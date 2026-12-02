@@ -6,7 +6,7 @@ Drop the root CAs you need the container to trust into this directory as `*.crt`
 `*.pem` (PEM encoded), then mount the directory at **`/certs`**. On every container
 start, `/custom-cont-init.d/00-ca-certs.sh` installs them into
 `/etc/pki/ca-trust/source/anchors/` and runs `update-ca-trust extract`, so `curl`,
-`openssl`, Python and friends inside the container pick them up.
+`openssl`, Python, Firefox and Chromium inside the container pick them up.
 
 ```yaml
 # docker compose
@@ -64,11 +64,13 @@ config where they can be rotated, sealed, or managed as a Kubernetes Secret.
   store.
 - **A TLS-intercepting corporate proxy.**
 
-## Firefox and other NSS consumers
+## Browsers
 
-Firefox does not use the system trust store; it has its own NSS database. Certificates
-mounted here are trusted by `curl`, `openssl` and the rest of the system, but Firefox
-still shows a warning interstitial for a host signed by your internal CA. Fixing that
-needs `security.enterprise_roots.enabled` set via a Firefox policy, which this image
-does not configure.
+Firefox and Chromium trust the mounted certificates too, with no policy or per-profile import.
+Both use NSS, and on Fedora NSS's built-in roots module, `libnssckbi.so`, is p11-kit's trust module, which reads `/etc/pki/ca-trust/source/anchors/`.
+
+The browsers read the anchors, not the bundle `update-ca-trust extract` writes, which is why the certificates are installed as anchors rather than mounted into `/etc/pki/ca-trust/extracted/`.
+A mount over the extracted bundle satisfies `curl` and `openssl`, leaves Firefox showing a certificate error, and makes `update-ca-trust extract` fail because it cannot replace a mounted file.
+
+A Firefox that bundles its own `libnssckbi.so`, such as Mozilla's release tarball, has its own root list and does not read the anchors.
 

@@ -104,6 +104,7 @@ anyway.
 | `chmod 0755 /usr/sbin/lsiown /docker-mods` | Ship 0744, so non-root cannot execute them; `init-adduser` exits 126 and halts every dependent service |
 | `chmod 0755` on any `s6-rc.d/*/run` that is not world-executable | Same failure one layer down — `init-mods-package-install` ships 0744 and halts the chain. Done with a `find` so a new offender upstream is covered; the `up` files stay 0644 because s6-rc interprets rather than execs them |
 | `chgrp -R 0` + `chmod -R g=u` on `UNPRIVILEGED_PATHS` | The init scripts write into `/etc/nginx`, `/usr/share/selkies` and friends at runtime |
+| `chmod u+w` on `extracted/pem/directory-hash` before the above | Lets the CA hook's `update-ca-trust extract` finish; see [update-ca-trust as a non-root uid](#update-ca-trust-as-a-non-root-uid) |
 | `s6-setuidgid` shim | See above |
 | `05-unpriv-passwd.sh` hook | An arbitrary uid has no `passwd` entry, and `getpwuid()` failures surface obscurely in plasmashell, dbus and ssh |
 | sink setup replaced by `selkies-audio-setup` (no pidfile wait) | Applied unconditionally and grep-guarded; see [pulseaudio](#pulseaudio) |
@@ -149,6 +150,24 @@ what lets the passwd hook work for an unknown uid. This is the conventional patt
 arbitrary-uid images and it is a real relaxation: in exchange for running with no
 capabilities, the container gives up the read-only-ness of a handful of `/etc` paths.
 For a single-user desktop behind authentication that is a good trade, but it is a trade.
+
+### update-ca-trust as a non-root uid
+
+The CA hook runs `update-ca-trust extract`, which writes three places: the bundles under `/etc/pki/ca-trust/extracted/`, the OpenSSL hash directory `extracted/pem/directory-hash/`, and hash links into it from `/etc/pki/tls/certs/`.
+All three are in `UNPRIVILEGED_PATHS`, and `directory-hash` also gets `chmod u+w` first.
+It ships `0555`, so `g=u` alone would leave it read-only for the group, and p11-kit's response is to `chmod` it, which only the owner can do.
+
+Without those, the extract fails part-way and the hook logs that the CA is not trusted.
+The bundles are written before the failure, so `curl`, Python and the browsers do trust it; only programs that look certificates up by hash, such as OpenSSL with `CApath`, miss it.
+
+One line per start remains:
+
+```
+p11-kit: couldn't set directory permissions: /etc/pki/ca-trust/extracted/pem/directory-hash: Unknown error 1
+```
+
+p11-kit is restoring `0555` after writing, which again needs the owner.
+The directory stays group-writable, so the next start rewrites it the same way.
 
 ## pulseaudio
 

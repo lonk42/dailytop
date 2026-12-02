@@ -24,16 +24,14 @@ RUN rpm --import https://packages.microsoft.com/keys/microsoft.asc && \
 		bind-utils iputils wget helm kubectl opentofu kustomize yakuake python3-dbus libadwaita uv && \
 	dnf clean all
 
-#  3. Pinned binaries - Terraform, k9s, oc; Not packaged in Fedora, so fetched by version.
+#  3. Latest binaries - Terraform, k9s, oc; Not packaged in Fedora, so fetched from each project's latest release.
 # docs/image-design.md#terraform-and-k9s-use-curl-not-wget
-ARG TERRAFORM_VERSION=1.14.8
-ARG K9S_VERSION=0.51.0
-ARG OC_VERSION=4.22.6
-RUN curl -fsSL "https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/terraform_${TERRAFORM_VERSION}_linux_amd64.zip" -o /tmp/terraform.zip && \
+RUN TERRAFORM_VERSION=$(curl -fsSL https://api.github.com/repos/hashicorp/terraform/releases/latest | jq -r '.tag_name | ltrimstr("v")') && \
+	curl -fsSL "https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/terraform_${TERRAFORM_VERSION}_linux_amd64.zip" -o /tmp/terraform.zip && \
 	unzip -q /tmp/terraform.zip -d /usr/local/bin && rm -f /tmp/terraform.zip /usr/local/bin/LICENSE.txt && \
-	curl -fsSL "https://github.com/derailed/k9s/releases/download/v${K9S_VERSION}/k9s_Linux_amd64.tar.gz" -o /tmp/k9s.tar.gz && \
+	curl -fsSL "https://github.com/derailed/k9s/releases/latest/download/k9s_Linux_amd64.tar.gz" -o /tmp/k9s.tar.gz && \
 	tar -xzf /tmp/k9s.tar.gz -C /usr/local/bin k9s && rm -f /tmp/k9s.tar.gz && \
-	curl -fsSL "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/${OC_VERSION}/openshift-client-linux.tar.gz" -o /tmp/oc.tar.gz && \
+	curl -fsSL "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/stable/openshift-client-linux.tar.gz" -o /tmp/oc.tar.gz && \
 	tar -xzf /tmp/oc.tar.gz -C /usr/local/bin oc && rm -f /tmp/oc.tar.gz
 
 #  4. Login shells - abc/root ship with an empty shell field, which makes xterm warn and fall back.
@@ -260,9 +258,11 @@ EOF
 # 11c - Exec bits and group-root permissions. The init scripts write these paths at runtime, so any uid in gid 0 needs group write; extend the list for a new "Permission denied".
 # docs/unprivileged.md#what-the-image-changes
 ARG UNPRIVILEGED_PATHS="/etc/nginx /usr/share/selkies /etc/glvnd/egl_vendor.d \
-/etc/vulkan/icd.d /etc/pki/ca-trust/source/anchors /etc/pki/ca-trust/extracted \
+/etc/vulkan/icd.d /etc/pki/ca-trust/source/anchors /etc/pki/ca-trust/extracted /etc/pki/tls/certs \
 /var/lib/nginx /var/log/nginx /defaults /app /etc/passwd /etc/group"
-RUN chmod 0755 /usr/local/bin/s6-setuidgid-unpriv /custom-cont-init.d/05-unpriv-passwd.sh && \
+# directory-hash ships 0555, which g=u would copy, and p11-kit can only chmod a directory it owns.
+RUN chmod u+w /etc/pki/ca-trust/extracted/pem/directory-hash && \
+	chmod 0755 /usr/local/bin/s6-setuidgid-unpriv /custom-cont-init.d/05-unpriv-passwd.sh && \
 	[ "$(readlink /command/s6-setuidgid)" = "../package/admin/s6/command/s6-setuidgid" ] && \
 	ln -sf /usr/local/bin/s6-setuidgid-unpriv /command/s6-setuidgid && \
 	chmod 0755 /usr/sbin/lsiown /docker-mods && \

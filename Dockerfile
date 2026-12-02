@@ -979,7 +979,7 @@ ARG UNPRIVILEGED=false
 # ANY uid works provided the pod runs with gid 0, the usual convention. Extending
 # this list is how you fix a new "Permission denied" from an init script.
 ARG UNPRIVILEGED_PATHS="/etc/nginx /usr/share/selkies /etc/glvnd/egl_vendor.d \
-/etc/vulkan/icd.d /etc/pki/ca-trust/source/anchors /etc/pki/ca-trust/extracted \
+/etc/vulkan/icd.d /etc/pki/ca-trust/source/anchors /etc/pki/ca-trust/extracted /etc/pki/tls/certs \
 /var/lib/nginx /var/log/nginx /defaults /app /etc/passwd /etc/group"
 
 # A non-root master cannot setuid, so `user` is a warning per start, and the pid file
@@ -1041,6 +1041,8 @@ EOF
 
 # lsiown and /docker-mods ship 0744, so a non-root container cannot execute them and
 # init-adduser exits 126 -- which halts every service that depends on it.
+# directory-hash ships 0555, which g=u would copy, and p11-kit can only chmod a directory
+# it owns. docs/unprivileged.md#update-ca-trust-as-a-non-root-uid
 RUN if [ "${UNPRIVILEGED}" = "true" ]; then \
 		chmod 0755 /usr/local/bin/s6-setuidgid-unpriv && \
 		bash -n /usr/local/bin/s6-setuidgid-unpriv && \
@@ -1051,8 +1053,11 @@ RUN if [ "${UNPRIVILEGED}" = "true" ]; then \
 		! find /etc/s6-overlay/s6-rc.d -name run -type f ! -perm -o+x | grep -q . && \
 		chmod 0755 /custom-cont-init.d/05-unpriv-passwd.sh && \
 		bash -n /custom-cont-init.d/05-unpriv-passwd.sh && \
+		chmod u+w /etc/pki/ca-trust/extracted/pem/directory-hash && \
 		chgrp -R 0 ${UNPRIVILEGED_PATHS} && \
 		chmod -R g=u ${UNPRIVILEGED_PATHS} && \
+		[ "$(stat -c '%A %G' /etc/pki/ca-trust/extracted/pem/directory-hash)" = "drwxrwxr-x root" ] && \
+		[ "$(stat -c '%A %G' /etc/pki/tls/certs)" = "drwxrwxr-x root" ] && \
 		[ "$(stat -c '%A %G' /usr/sbin/lsiown)" = "-rwxr-xr-x root" ] && \
 		[ "$(stat -c '%A %G' /etc/passwd)" = "-rw-rw-r-- root" ]; \
 	else \
