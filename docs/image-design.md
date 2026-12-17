@@ -45,13 +45,12 @@ s6-rc-db -c <db> all-dependencies init-custom-files | grep -x init-selkies-confi
 | Hook | Stage | Purpose |
 |---|---|---|
 | `00-ca-certs.sh` | base | [Trust mounted CAs](#extra-ca-trust) |
-| `01-set-passwords.sh` | full | [Account passwords from `$USER_PASSWORD`](#account-passwords) |
+| `01-set-passwords.sh` | desktop | [Account passwords from `$USER_PASSWORD`](#account-passwords) |
 | `02-nvidia-proc-unmount.sh` | desktop | [Restore `/proc` for bwrap](#nvidia-proc-overmount-breaks-flatpak) |
 | `03-nvidia-flatpak-gl.sh` | desktop | [Match the host driver](#nvidia-flatpak-gl-extension) |
 | `04-no-gpu.sh` | coder | [Neutralise the GPU autodetect](#neutralising-the-gpu-autodetect) |
 | `05-unpriv-passwd.sh` | coder, `UNPRIVILEGED=true` only | [A passwd entry for an arbitrary uid](unprivileged.md#what-the-image-changes) |
-| `06-nvidia-gbm-link.sh` | k8s | [The GBM backend, in Fedora's libdir](#nvidia-libraries-land-in-the-wrong-libdir) |
-| `07-nvidia-glcore-links.sh` | k8s | [The GL and EGL cores, likewise](#nvidia-libraries-land-in-the-wrong-libdir) |
+| `06-nvidia-gbm-link.sh` | desktop | [The GBM backend, in Fedora's libdir](#nvidia-libraries-land-in-the-wrong-libdir) |
 | `08-nvidia-egl-x11.sh` | desktop | [glvnd configs for the mounted EGL-on-X11 libraries](#firefox-egl-on-x11-then-vaapi) |
 | `09-firefox-vaapi.sh` | desktop | [Firefox hardware decode prefs](#firefox-egl-on-x11-then-vaapi) |
 
@@ -108,24 +107,11 @@ They are not free: `azure-cli` is ~627 MB across 137 packages (the whole
 Set `INSTALL_GCLOUD=false` and drop the unwanted names from `BASE_PACKAGES` to get that
 back.
 
-### kwin DISPLAY strip
-
-kwin's GL init could historically deadlock when `DISPLAY` pointed at a pre-bound but
-unserved X socket — xcb-connect to its own listener blocked in `poll()` forever, s6
-restart-looped the desktop, and each iteration leaked a kwin. The wrapper that caused it
-is gone from current bases (kwin spawns Xwayland itself), but the strip is kept as
-insurance: kwin never needs `DISPLAY`, and the rest of the session still gets
-it from startwm's own export.
-
-It lives in `base` so every variant benefits. The lock-screen half of the same upstream
-line is patched separately in `desktop`, which is why both stages grep for it.
-
 ### Defaults for selkies range settings
 
 A selkies `range` setting holds the bounds a client may choose between and the value it starts on.
-Both go in the one variable, comma-separated: `SELKIES_FRAMERATE=8-120,30` allows 8 to 120 and starts at 30.
-A span alone keeps the stock starting value, clamped into the span, so `SELKIES_FRAMERATE=8-30` starts at 30.
-A bare number, `SELKIES_FRAMERATE=30`, locks the setting.
+Both go in the one variable, comma-separated: `SELKIES_FRAMERATE=30,8-120` starts at 30 and allows 8 to 120.
+A span alone (`8-120`) or a start alone (`30`) sets only that part, and a span of one value (`30-30`) locks the setting.
 
 The range settings and their stock starting values:
 
@@ -286,6 +272,24 @@ flatpak list --runtime | grep nvidia
 The extension is deliberately not installed at build time: flatpak cannot resolve the
 ref without knowing the host driver, and there is no GPU in the builder.
 
+### NVIDIA libraries land in the wrong libdir
+
+The container runtime injects the userspace driver into the *node's* library layout.
+On a Debian or Ubuntu node that is `/usr/lib/x86_64-linux-gnu`, and on an Arch host `/usr/lib`; this image is Fedora, whose libgbm searches only `/usr/lib64/gbm` for a GBM backend.
+Without one, selkies cannot allocate a buffer on the GPU and starts an X11 session with Mesa in software:
+
+```
+GPU: nvidia on /dev/dri/renderD128, unusable: Failed to allocate GBM buffer
+```
+
+`06-nvidia-gbm-link.sh` locates `libnvidia-allocator.so.1` at startup and links it as `/usr/lib64/gbm/nvidia-drm_gbm.so`, so the fix tracks whatever driver version the host runs and needs no mount of the driver directory.
+It is in `desktop`, so `full` and `k8s` both carry it.
+It does nothing when no driver was injected.
+
+The GL and EGL cores need no link: `/usr/lib/x86_64-linux-gnu` is on the loader path, and `libEGL_nvidia`/`libGLX_nvidia` resolve their `libnvidia-*` cores from there.
+
+This is separate from the EGL-on-X11 platform libraries above, which are not injected and need a mount.
+
 ### Firefox: EGL on X11, then VAAPI
 
 Firefox runs under XWayland here — set `MOZ_ENABLE_WAYLAND=0` in your deployment,
@@ -319,6 +323,14 @@ when it is missing.
 The visible symptom of any of this being absent is a streamed desktop that is smooth
 until a video plays and then caps out around 20fps: Firefox cannot paint frames faster,
 so selkies has nothing more to encode.
+
+Fedora's ffmpeg carries no H.264 decoder, so Firefox decodes H.264 in software through openh264 whatever the GPU.
+VP9 and AV1 go through VAAPI, and they are what YouTube serves.
+To check, play a VP9 video and look for `/dev/dri` among the RDD process's file descriptors:
+
+```bash
+ls -l /proc/$(pgrep -f -- '-contentproc.*rdd')/fd | grep -c /dev/dri   # 0 = software decode
+```
 
 ### The KDE lock screen
 
@@ -355,23 +367,16 @@ container; there is no lock screen in the variant built that way.
 
 ## full
 
-### Docker-in-Docker and the OCI runtime assertion
+### Docker-in-Docker
 
-The base ships `svc-docker` enabled by default plus moby-engine, containerd and
-containerd-shim-runc-v2.
-It also ships `runc`, so this image installs only `docker-buildx` and **asserts** the
-runtime rather than installing it.
-The assertion is the point: Fedora's `moby-engine` does not depend on an OCI runtime, so
-a base rebuilt without one would otherwise ship a dockerd that dies instantly and is
-restart-looped by s6 every ~4s forever.
+From `ls311` the base ships no Docker.
+Its `svc-docker` downloads the latest static Docker, buildx and compose at every container start, unless `dockerd` is already on `PATH`.
+This image installs those three at build time instead, pinned by `DOCKER_VERSION`, `BUILDX_VERSION` and `COMPOSE_VERSION`, so a start needs no network and the version does not drift between recreates.
+The build checks that upstream's skip condition is still the line it relies on.
 
-The log noise is not the damage — [each restart stacks another tmpfs on
-`/tmp`](troubleshooting.md#svc-docker-restart-loop-stacks-tmpfs-on-tmp), which buries
-the session D-Bus socket and makes flatpak apps fail silently.
+`/etc/docker/daemon.json` turns off the containerd snapshotter and pins the inner bridges to `DIND_ADDRESS_POOL`; [why the pool](troubleshooting.md#the-nested-dockerd-takes-the-containers-network-down).
 
-With `INSTALL_DIND=false` the service is **removed** instead. That removal is mandatory
-for any image without the docker toolchain, which is why `k8s` and `coder` both do it
-too.
+With `INSTALL_DIND=false` the service is **removed** instead, which is what `k8s` and `coder` do.
 
 The container also has to run `privileged`. Upstream's `svc-docker` probes for
 `/dev/cpu_dma_latency`, a device node that only a privileged container has, and execs
@@ -386,14 +391,8 @@ pgrep -a dockerd; ls -l /dev/cpu_dma_latency   # both empty = the probe failed
 `INSTALL_DIND=false` instead — the service parks either way, but removal is the
 honest form of it.
 
-Check what a new base provides before trusting the assertion to be cheap:
-
-```bash
-docker run --rm --entrypoint sh <base image> -c 'command -v runc || command -v crun'
-```
-
-If that prints nothing the build fails at the assertion, which is the intended outcome —
-put the `dnf install` back rather than removing the check.
+`svc-docker` also parks when `/var/run/docker.sock` already exists, which is meant for a socket mounted from the host.
+A `dockerd` that is killed, by the OOM killer for example, leaves its socket behind, so Docker stays off until the container is recreated.
 
 ### sshd
 
@@ -404,28 +403,6 @@ so they survive container replacement. Override the config with `SSHD_CONFIG` at
 runtime.
 
 ## k8s
-
-### NVIDIA libraries land in the wrong libdir
-
-The container runtime injects the userspace driver into the *node's* library layout. On a
-Debian or Ubuntu node that is `/usr/lib/x86_64-linux-gnu`; this image is Fedora, which
-searches `/usr/lib64`. Two things break, both without an error message:
-
-- **GBM.** Fedora's libgbm only looks in `/usr/lib64/gbm`, so kwin cannot allocate a
-  buffer on the GPU and falls back to the Pixman software renderer. The streamed desktop
-  renders black while NVENC still appears to work.
-- **The GL and EGL cores.** NVIDIA's vendor libraries resolve `libnvidia-eglcore` and
-  friends relative to their own libdir rather than through ldconfig, so being in the
-  ldconfig cache is not enough. Removing the links reproducibly black-screens the desktop
-  with all seven cores present.
-
-`06-nvidia-gbm-link.sh` and `07-nvidia-glcore-links.sh` locate the injected libraries at
-startup and symlink them into Fedora's paths, so the fix tracks whatever driver version
-the node runs and needs no `hostPath` mount of the driver directory. Both no-op when
-nothing was injected.
-
-This is separate from the EGL-on-X11 platform libraries above, which are not injected at
-all and do need a mount.
 
 ### AV1
 
@@ -470,29 +447,20 @@ again](troubleshooting.md#the-x-display-number-changes-between-base-versions).
 
 ### CPU encode is baked in
 
-selkies encoder names are output modes, not hardware backends — see [the encoder
-model](troubleshooting.md#the-encoder-model-read-this-first). The LinuxServer base bakes
-`SELKIES_ENCODER=x264enc,jpeg`, whose first entry is the *hardware* path, so inheriting
-that default into a GPU-less image means a deployment that forgets the override silently
-lands on a backend that is not there.
-
-`SELKIES_USE_CPU` must be `true|locked`, not a bare `locked`, which parses to the exact
-opposite of the intent.
+`SELKIES_ENCODER=h264enc,jpeg` with `SELKIES_USE_CPU=true|locked`: software H.264, then JPEG.
+A name selkies does not know is skipped without an error, so an outdated name drops the stream to JPEG; see [the encoder model](troubleshooting.md#the-encoder-model-read-this-first).
+`SELKIES_USE_CPU` must be `true|locked`, not a bare `locked`.
 
 ### Neutralising the GPU autodetect
 
-"No GPU here, so nothing sets `DRINODE`" is not true in practice: a privileged container
-gets the host's `/dev`, so on a GPU node `/dev/dri` leaks in and `init-selkies-config`
-auto-selects it — with no userspace driver behind it.
+"No GPU here" is not true in practice: a privileged container gets the host's `/dev`, so on a GPU node the render node and `/dev/nvidia*` leak in with no userspace driver behind them.
+selkies then starts an X11 session, or kwin opens the node, and the stream is blank while everything reports success.
 
-Two env families with **opposite polarity** make this a trap, and getting the second one
-wrong produces a flat `#181818` desktop while everything reports success. The full
-analysis is in [blank flat-colour desktop: the compositor's GPU
-probe](troubleshooting.md#blank-flat-colour-desktop-the-compositors-gpu-probe).
+`04-no-gpu.sh` removes those device nodes, but only ones on the container's own `/dev` tmpfs, never a bind mount of the host's.
+It also deletes `DRI_NODE`/`DRINODE`/`SELKIES_RENDER_DRI` and sets `SELKIES_AUTO_GPU`/`AUTO_GPU` to `false`, two env families with **opposite polarity**.
+The full analysis is in [blank flat-colour desktop: the compositor's GPU probe](troubleshooting.md#blank-flat-colour-desktop-the-compositors-gpu-probe).
 
-`LIBGL_ALWAYS_SOFTWARE=1` keeps *applications* off the driverless render node too. It is
-defence in depth, not part of the fix — on its own it does nothing for the blank stream,
-because the compositor's probe is Rust/Smithay talking to GBM directly, not mesa GL.
+`LIBGL_ALWAYS_SOFTWARE=1` keeps *applications* off a driverless render node too.
 
 ### Sandboxing for Chromium and VS Code
 
@@ -513,64 +481,24 @@ its sandbox** on those two paths. Do not simplify these to an unconditional
 
 ### No HTTP basic auth
 
-The base turns `PASSWORD` into an `/etc/nginx/.htpasswd` entry and switches `auth_basic`
-on for both listeners. Coder already authenticates every request at its proxy before it
-reaches the workspace, so that is a second login prompt guarding a port only Coder can
-route to. The `PASSWORD` block and the four commented `auth_basic` lines it uncomments
-are removed from this stage, which makes `PASSWORD` and `CUSTOM_USER` inert here. The
-consequence to be deliberate about: run this image standalone with `:3000` published and
-there is no password in front of it — the desktop is only as private as the network path
-to it.
-
-The mechanism that goes with them: enabling basic auth is a blanket
-`sed -i 's/#//g'` over the rendered config. Nothing else in the file is commented today,
-so it does what it means to — and would silently enable anything a future base
-happens to comment out.
+The base passes `--enable-basic-auth=true` to selkies whenever `PASSWORD` is set.
+Coder already authenticates every request at its proxy before it reaches the workspace, so that is a second login prompt guarding a port only Coder can route to.
+This stage removes that branch from `svc-selkies/run`, which makes `PASSWORD` inert here.
+Run this image standalone with `:3000` published and there is no password in front of it: the desktop is only as private as the network path to it.
 
 ### TLS material lives in /run
 
-The base self-signs a certificate into `/config/ssl` on first start and reuses whatever
-it finds there afterwards. `/config` is the user's mount, which makes an ephemeral
-service credential part of the persisted workspace: a volume that came from another uid
-leaves `cert.key` (mode 600) unreadable, and a `/config` the session cannot write to
-means no certificate at all. Either way nginx fails to load it and exits — and nginx
-failing takes the desktop with it, because the stream is served through it.
+selkies self-signs into its `--https-cert` path when that is empty and reuses whatever it finds there afterwards.
+The base points it at `/config/ssl`, the user's mount, which makes an ephemeral service credential part of the persisted workspace.
+A volume that came from another uid leaves `cert.key` (mode 600) unreadable, and selkies exits on it with both ports and the desktop down; see [troubleshooting](troubleshooting.md#selkies-exits-on-the-certificate-in-config).
 
-This stage generates into `/run/ssl` instead, so the certificate is created fresh each
-start by whichever uid is running, and no deployment has to reason about a volume's
-history. `/run` is already required to be writable — [an `emptyDir` on it is fatal to
-omit](unprivileged.md#what-the-deployment-must-supply) — so this needs nothing new from
-the deployment.
+This stage points selkies at `/run/ssl` instead, so the certificate is created fresh each start by whichever uid is running.
+`/run` is already required to be writable ([an `emptyDir` on it is fatal to omit](unprivileged.md#what-the-deployment-must-supply)), so this needs nothing new from the deployment.
 
-The other stages keep `/config/ssl`: there the certificate is one a human accepts an
-exception for in a browser, and regenerating it on every restart re-prompts them.
-
-### The stock :80 server block
-
-Fedora's `nginx.conf` ships a default `server { listen 80; }` serving
-`/usr/share/nginx/html`. LinuxServer never touches it — the desktop is a separate
-`conf.d/default.conf` on 3000/3001 — so it is dead weight that nothing routes to, and it
-is removed here.
-
-Binding a port below 1024 needs `CAP_NET_BIND_SERVICE` unless
-`net.ipv4.ip_unprivileged_port_start` is 0, and that sysctl is **not** uniform across
-container runtimes: Docker and most containerd/kubelet setups default it to 0, CRI-O does
-not. So the identical unprivileged image binds :80 happily on one cluster and dies with
-`bind() to 0.0.0.0:80 failed (13: Permission denied)` on another — and nginx exiting
-takes the desktop with it.
-
-Beware the ordering when reading logs: nginx parses its whole configuration before it
-binds anything, so a certificate it cannot load masks a port it cannot bind. Fixing the
-first is what reveals the second.
+The other stages keep `/config/ssl`: there the certificate is one a human accepts an exception for in a browser, and regenerating it on every restart re-prompts them.
 
 ### Running unprivileged
 
 `UNPRIVILEGED=true` builds this stage to run as any non-root uid with no capabilities.
-It is off by default because it makes `PUID`/`PGID` inert and relaxes group permissions on
-paths the init scripts write. What it changes, what the deployment must supply, and why
-`SETUID`/`SETGID` cannot help: [unprivileged.md](unprivileged.md).
-
-The sink setup that `base` replaces with `selkies-audio-setup` covers this stage too. It
-resolves the socket from `PULSE_RUNTIME_PATH` via `pactl` rather than the hardcoded
-`/defaults` the upstream block waited on, so no separate unprivileged patch is needed:
-[troubleshooting.md](troubleshooting.md#no-audio-the-output-sink-was-never-created).
+It is off by default because it makes `PUID`/`PGID` inert and relaxes group permissions on paths the init scripts write.
+What it changes, what the deployment must supply, and why `SETUID`/`SETGID` cannot help: [unprivileged.md](unprivileged.md).

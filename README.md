@@ -49,8 +49,8 @@ dailytop is a much fatter base including support for a larger variety of desktop
 |---|---|---|
 | `base` | Upstream fixes, the CLI toolkit, VS Code. | Firefox, Chromium, gh, aws/az/gcloud, helm, kubectl, oc, k9s, argocd, Terraform/OpenTofu, yakuake, clipit, kontinue; no flatpaks |
 | `desktop` | `base` + a full desktop session. | flatpak + Flathub, Spotify, Claude Desktop, Firefox hardware decode |
-| `full` | `desktop` + a workstation toolchain. | sshd, DinD, runtime password setup |
-| `k8s` | `desktop` + node-layout fixes for a cluster. | `vainfo`, the injected-driver symlink hooks, no sshd |
+| `full` | `desktop` + a workstation toolchain. | sshd, DinD, `sshpass`, `irssi`, `mutt` |
+| `k8s` | `desktop` + NVIDIA defaults for a cluster. | `vainfo`, the NVIDIA video-decode environment baked in, no sshd or DinD |
 | `coder` | A [Coder](https://coder.com) workspace. | `base` + the Coder agent as an s6 service; no flatpaks, no HTTP basic auth |
 
 | Variant | GPU support | Docker in Docker | Lockscreen | Unprivileged |
@@ -62,15 +62,13 @@ dailytop is a much fatter base including support for a larger variety of desktop
 | `coder` | ❌ | ❌ | ❌ | ✅ \*\*\*\* |
 
 - \* `base` and `desktop` still carry the upstream `svc-docker` service.
-  The base ships an OCI runtime as of `ls291`, so it no longer restart-loops and [stacks
-  a tmpfs on `/tmp`](docs/troubleshooting.md#svc-docker-restart-loop-stacks-tmpfs-on-tmp);
-  unprivileged, it parks on `sleep infinity` instead. `k8s` and `coder` remove the service.
+  Privileged, it downloads the latest Docker at start; unprivileged, it parks on `sleep infinity`.
+  `full` installs a pinned Docker, and `k8s` and `coder` remove the service.
 - \*\* DinD requires `privileged: true`. Upstream's `svc-docker` starts dockerd only when
   `/dev/cpu_dma_latency` exists and otherwise parks on `sleep infinity`, reporting healthy
   the whole time. Build with `INSTALL_DIND=false` if you cannot grant it.
-  [Detail](docs/image-design.md#docker-in-docker-and-the-oci-runtime-assertion)
-- \*\*\* `k8s` adds the symlink hooks that find the injected driver in the node's libdir,
-  on top of `desktop`'s NVIDIA hooks.
+  [Detail](docs/image-design.md#docker-in-docker)
+- \*\*\* `k8s` bakes the NVIDIA video-decode environment (`LIBVA_DRIVER_NAME`, `NVD_BACKEND`, `MOZ_DISABLE_RDD_SANDBOX`) on top of `desktop`'s NVIDIA hooks.
 - \*\*\*\* Opt-in, via `--build-arg UNPRIVILEGED=true` — published as the `coder-unpriv`
   variant.
 
@@ -131,7 +129,7 @@ $EDITOR examples/coder-template/main.tf   # locals: namespace, image, ca_cert_se
 cd examples/coder-template && coder templates push dailytop
 ```
 
-Set `local.image` to `ghcr.io/lonk42/dailytop:coder-unpriv-ls310-<version>` and
+Set `local.image` to `ghcr.io/lonk42/dailytop:coder-unpriv-ls314-<version>` and
 `local.unprivileged = true` on a cluster that forbids root containers. Behind an internal
 CA, `local.ca_cert_secret` is required — without it the agent's first curl fails `x509`
 and the workspace never reports healthy, with the desktop up the whole time.
@@ -141,9 +139,7 @@ and the workspace never reports healthy, with the desktop up the whole time.
 ### NVIDIA
 
 Uncomment the three blocks marked **NVIDIA** in
-[`docker-compose.yaml`](docker-compose.yaml) and set
-`SELKIES_ENCODER=x264enc,x264enc-striped,jpeg` in `.env`. The file runs software-rendered
-by default.
+[`docker-compose.yaml`](docker-compose.yaml). The file runs software-rendered by default.
 
 Exposing the device nodes is not enough — only the NVIDIA container runtime injects the
 userspace driver, and without it you get software rendering and no NVENC with no obvious
@@ -181,8 +177,8 @@ Beyond [webtop's own variables](https://docs.linuxserver.io/images/docker-webtop
 | `CA_CERT_DIR` | `/certs` | Where to load extra root CAs from |
 | `PRIVATE_REGISTRY` | *(empty)* | Registry `host[:port]` to trust from the inner DinD daemon |
 | `SSHD_CONFIG` | `/defaults/sshd_config` | Use your own sshd config |
-| `SELKIES_ENCODER` | per variant | Ordered fallback list — [read this first](docs/troubleshooting.md#the-encoder-model-read-this-first) |
-| `SELKIES_FRAMERATE` | `8-240,60` | Span and starting value for a range setting, also `SELKIES_VIDEO_CRF` and others — [detail](docs/image-design.md#defaults-for-selkies-range-settings) |
+| `SELKIES_ENCODER` | `h264enc,jpeg` | Ordered fallback list — [read this first](docs/troubleshooting.md#the-encoder-model-read-this-first) |
+| `SELKIES_FRAMERATE` | `60,8-240` | Starting value and span for a range setting, also `SELKIES_VIDEO_CRF` and others — [detail](docs/image-design.md#defaults-for-selkies-range-settings) |
 | `FIREFOX_DISABLE_AV1` | `false`, `true` on `k8s` | Forces YouTube to VP9, for cards with no AV1 decode block |
 | `MOZ_DISABLE_RDD_SANDBOX` | *(unset)* | Required for Firefox hardware decode; weakens its media-decoder sandbox |
 
@@ -196,8 +192,8 @@ Beyond [webtop's own variables](https://docs.linuxserver.io/images/docker-webtop
 - **Coder** (`coder` target) —
   [`examples/coder-template/main.tf`](examples/coder-template/main.tf). Coder
   authenticates at its proxy, so this variant drops webtop's own basic auth
-  (`PASSWORD`/`CUSTOM_USER` are inert) and self-signs its nginx certificate into `/run`
-  rather than the workspace volume.
+  (`PASSWORD` is inert) and points selkies' self-signed certificate at `/run`
+  instead of the workspace volume.
 
 `shm_size: "2gb"` (or a 2 GiB `/dev/shm` `emptyDir`) is required — Chromium and Electron
 apps crash on Docker's 64 MB default. On Kubernetes,
@@ -210,19 +206,16 @@ same job for flatpak's bwrap; a variant with no flatpaks needs neither.
 These are defects in the base image and its selkies build rather than features of this
 one. They are documented so they can be dropped when upstream fixes them:
 
-- **A Docker-in-Docker service that breaks the desktop.** The base enables `svc-docker`
-  but current Fedora bases ship no OCI runtime, so dockerd restart-loops and stacks a
-  tmpfs on `/tmp` every 4 seconds until the session D-Bus socket is buried and flatpak
-  apps fail silently.
+- **Docker-in-Docker on by default.** In a privileged container the base downloads Docker on first start and runs `dockerd`; `k8s` and `coder` remove the service.
   [Detail](docs/troubleshooting.md#svc-docker-restart-loop-stacks-tmpfs-on-tmp)
+- **A blank desktop from inherited GPU devices.** A GPU-less image in a privileged container gets the host's GPU device nodes, and selkies starts a session Fedora KDE cannot run; `coder` removes the nodes.
+  [Detail](docs/troubleshooting.md#blank-flat-colour-desktop-the-compositors-gpu-probe)
 - **Flatpaks fail under the NVIDIA runtime.** The toolkit's overmount on
   `/proc/driver/nvidia/params` trips the kernel's `mount_too_revealing` check and bwrap
   cannot start. [Detail](docs/image-design.md#nvidia-proc-overmount-breaks-flatpak)
 - **No lock screen.** kwin is launched with `--no-lockscreen`, and on Plasma 6 Wayland
   kwin is what registers the ScreenSaver DBus service.
   [Detail](docs/image-design.md#the-kde-lock-screen)
-- **A privileged container can take minutes to start.** rtkit, activated on the base's system bus, can stop answering, and pulseaudio blocks on every realtime request.
-  [Detail](docs/troubleshooting.md#the-desktop-takes-minutes-to-start-and-the-pod-restart-loops)
 - **Flatpak apps missing from the KDE menu**, because the session is not a login shell.
   [Detail](docs/image-design.md#flatpak-apps-in-the-kde-menu)
 

@@ -5,8 +5,8 @@
 #   ./build.sh full
 #   docker compose up -d          # then open https://localhost:3001/
 #
-# Software rendered by default. For NVIDIA, uncomment the two NVIDIA blocks below and
-# set SELKIES_ENCODER=x264enc,x264enc-striped,jpeg in .env.
+# Software rendered by default. For NVIDIA, uncomment the two NVIDIA blocks below;
+# h264enc then encodes on the GPU.
 services:
   dailytop:
     image: ${IMAGE:-dailytop:full}
@@ -29,7 +29,7 @@ services:
     # Required by DinD: upstream's svc-docker starts dockerd only when
     # /dev/cpu_dma_latency exists, and parks on `sleep infinity` when it does not.
     # Set INSTALL_DIND=false at build time to drop both.
-    # docs/image-design.md#docker-in-docker-and-explicit-runc
+    # docs/image-design.md#docker-in-docker
     privileged: true
 
     environment:
@@ -41,8 +41,8 @@ services:
       - SUBFOLDER=/
       # Native Wayland capture. docs/troubleshooting.md#the-encoder-model-read-this-first
       - PIXELFLUX_WAYLAND=true
-      # Ordered fallback list. `x264enc` is the HARDWARE path -- CPU-only default here.
-      - SELKIES_ENCODER=${SELKIES_ENCODER:-x264enc-striped,jpeg}
+      # Ordered fallback list: H.264 on the GPU where there is one, in software where not.
+      - SELKIES_ENCODER=${SELKIES_ENCODER:-h264enc,jpeg}
       - USER_PASSWORD=${USER_PASSWORD:?set USER_PASSWORD in .env (see .env.example)}
       # - LOCK_ON_STARTUP=false
       # - CLIPIT_AUTOSTART=false

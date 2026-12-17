@@ -67,7 +67,7 @@ More in [build environment gotchas](troubleshooting.md#build-environment-gotchas
 
 | Arg | Default | Notes |
 |---|---|---|
-| `WEBTOP_BASE_IMAGE` | `lscr.io/linuxserver/webtop:fedora-kde-81652d91-ls310` | Pinned deliberately, not rolling — see [the base pin](image-design.md#the-base-pin) |
+| `WEBTOP_BASE_IMAGE` | `lscr.io/linuxserver/webtop:fedora-kde-0d97c886-ls314` | Pinned deliberately, not rolling — see [the base pin](image-design.md#the-base-pin) |
 | `BASE_PACKAGES` | *(the CLI toolkit — see the Dockerfile)* | From Fedora's repos |
 | `INSTALL_VSCODE` | `true` | Needs Microsoft's repo, hence its own switch |
 | `INSTALL_GCLOUD` | `true` | Needs Google's repo, hence its own switch; pulls `gcloud` and the GKE auth plugin, ~449 MB |
@@ -96,7 +96,12 @@ More in [build environment gotchas](troubleshooting.md#build-environment-gotchas
 |---|---|---|
 | `FULL_PACKAGES` | `sshpass irssi mutt` | |
 | `FULL_FLATPAKS` | *(empty)* | Extra flatpaks for this target only, e.g. `org.gimp.GIMP` |
-| `INSTALL_DIND` | `true` | `false` **removes** the base's `svc-docker`, which is mandatory without the toolchain — [why](image-design.md#docker-in-docker-and-the-oci-runtime-assertion) |
+| `INSTALL_DIND` | `true` | `false` **removes** the base's `svc-docker` — [why](image-design.md#docker-in-docker) |
+| `DOCKER_VERSION` | `29.10.2` | Static Docker from `download.docker.com` |
+| `BUILDX_VERSION` | `0.39.1` | |
+| `COMPOSE_VERSION` | `5.8.1` | |
+| `DIND_ADDRESS_POOL` | `10.201.0.0/16` | [Inner bridge subnets](troubleshooting.md#the-nested-dockerd-takes-the-containers-network-down) |
+| `DIND_ADDRESS_POOL_SIZE` | `24` | |
 | `INSTALL_SSHD` | `true` | [Unprivileged sshd, key auth only](image-design.md#sshd) |
 | `SSHD_PORT` | `2222` | |
 

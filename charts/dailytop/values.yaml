@@ -32,10 +32,9 @@ env:
   # Firefox's native-Wayland path freezes against this compositor, and the image's
   # VAAPI prefs assume XWayland.
   MOZ_ENABLE_WAYLAND: "0"
-  # Ordered encoder fallback list, set by the chart: `x264enc-striped,jpeg` (both CPU
-  # encoders), or `x264enc,x264enc-striped,jpeg` when `gpu.enabled` puts the hardware
-  # path first. Uncomment to pin it yourself.
-  # SELKIES_ENCODER: x264enc-striped,jpeg
+  # Ordered encoder fallback list, set by the chart to `h264enc,jpeg`: H.264 on the GPU
+  # where there is one and in software where there is not, then JPEG. Uncomment to pin it.
+  # SELKIES_ENCODER: h264enc,jpeg
   # The KDE lock screen needs a password to open it, so the chart refuses to render this
   # as "true" without `auth.existingSecret`. docs/image-design.md#the-kde-lock-screen
   LOCK_ON_STARTUP: "false"
@@ -184,7 +183,7 @@ resources:
 probes:
   # What the probes treat as "up".
   #
-  #   session  execs sessionCommand. nginx answers on the http port whether or not the
+  #   session  execs sessionCommand. selkies answers on the http port whether or not the
   #            desktop behind it is alive, so a port check reports a healthy pod through
   #            a session that is crash-looping and serving nothing.
   #   tcp      connects to the http port. Cheaper, and all a non-selkies image can do.
@@ -195,23 +194,12 @@ probes:
   # Both processes are required for a usable stream: selkies serves it, kwin produces
   # the frames. Matched on process NAME -- `pgrep -f` matches the probe's own shell in
   # its own command line and would succeed no matter what is running.
-  #
-  # Both being alive is not sufficient. selkies binds its screen capture to the desktop
-  # session once, so a desktop that restarted on its own reconnects but is never
-  # captured: the stream is dead while both processes report up. The last check catches
-  # that pairing by age -- selkies is started first and never by much, so a selkies far
-  # older than the desktop means they are no longer the pair that was bound together.
-  # Skipped where s6-svstat cannot answer, leaving the process checks alone.
   sessionCommand:
     - /bin/sh
     - -c
     - |
       pgrep -x selkies >/dev/null || exit 1
       pgrep -x kwin_wayland >/dev/null || exit 1
-      s=$(s6-svstat -o updownfor /run/service/svc-selkies 2>/dev/null) || exit 0
-      d=$(s6-svstat -o updownfor /run/service/svc-de 2>/dev/null) || exit 0
-      case "$s:$d" in *[!0-9:]*|*::*|:*|*:) exit 0 ;; esac
-      [ "$s" -le "$((d + 60))" ]
 
   startup:
     enabled: true

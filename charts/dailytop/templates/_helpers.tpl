@@ -76,14 +76,11 @@ Container environment: the chart's own defaults for the enabled features, with
 {{- $_ := set $defaults "NVIDIA_DRIVER_CAPABILITIES" .Values.gpu.driverCapabilities -}}
 {{- $_ := set $defaults "DRINODE" .Values.gpu.driNode -}}
 {{- $_ := set $defaults "DRI_NODE" .Values.gpu.driNode -}}
-{{/* `x264enc` is the hardware path, and offering it first is the whole point of a GPU. */}}
-{{- $_ := set $defaults "SELKIES_ENCODER" "x264enc,x264enc-striped,jpeg" -}}
-{{- else -}}
-{{- $_ := set $defaults "SELKIES_ENCODER" "x264enc-striped,jpeg" -}}
 {{- end -}}
+{{/* `h264enc` encodes on the GPU where there is one and in software where there is not. */}}
+{{- $_ := set $defaults "SELKIES_ENCODER" "h264enc,jpeg" -}}
 {{- if .Values.unprivileged.enabled -}}
 {{- $_ := set $defaults "LSIO_NON_ROOT_USER" "true" -}}
-{{- $_ := set $defaults "PULSE_RUNTIME_PATH" "/run/pulse" -}}
 {{- $_ := set $defaults "NO_GAMEPAD" "1" -}}
 {{- if .Values.unprivileged.username -}}
 {{- $_ := set $defaults "UNPRIV_USERNAME" .Values.unprivileged.username -}}

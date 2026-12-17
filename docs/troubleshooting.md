@@ -14,7 +14,6 @@ Logs live **only** in the container's stdout — `docker logs <container>` or
 - [Container env is truncated at the first newline](#container-env-is-truncated-at-the-first-newline)
 - [`svc-docker` restart loop stacks tmpfs on `/tmp`](#svc-docker-restart-loop-stacks-tmpfs-on-tmp)
 - ["Waiting for stream" — the VAAPI fd leak](#waiting-for-stream--the-vaapi-fd-leak)
-- [The desktop restarted and the stream never came back](#the-desktop-restarted-and-the-stream-never-came-back)
 - [Never restart selkies to fix the desktop](#never-restart-selkies-to-fix-the-desktop)
 - [The nested dockerd takes the container's network down](#the-nested-dockerd-takes-the-containers-network-down)
 - [Stuck modifier key](#stuck-modifier-key)
@@ -28,92 +27,67 @@ Logs live **only** in the container's stdout — `docker logs <container>` or
 
 ## The encoder model (read this first)
 
-The selkies `SELKIES_ENCODER` names are **output modes, not hardware backends**:
+`SELKIES_ENCODER` is an ordered list, and the first entry is the encoder a client starts on.
+Each full-frame encoder picks its own backend: NVENC or VA-API where the GPU behind `DRI_NODE` encodes that codec, software otherwise.
 
-| Value | What it actually is |
+| Value | Encoder |
 |---|---|
-| `jpeg` | CPU, MJPEG |
-| `x264enc` | H.264 full-frame. **The HARDWARE path.** pixelflux picks the backend at runtime from the *driver behind `DRI_NODE`*: `i915`/`amdgpu` → VAAPI, `nvidia` → NVENC (CUDA + `libnvidia-encode`). Zero-copy when `DRINODE == DRI_NODE`. |
-| `x264enc-striped` | H.264 striped, **forced CPU** (libx264) |
+| `h264enc` | H.264: NVENC or VA-API on a GPU that carries it, x264 otherwise. `x264enc` is an alias |
+| `h265enc`, `vp8enc`, `vp9enc`, `av1enc` | The same model for their codecs |
+| `jpeg` | CPU, striped JPEG |
 
-So `x264enc` on a machine with no usable GPU driver is a misconfiguration, not a
-graceful default — and it is what the LinuxServer base bakes. `SELKIES_ENCODER` is an
-ordered fallback list; the first entry is the default.
+There are no `-striped` encoders.
+**selkies skips a name it does not know without an error**, so `x264enc-striped,jpeg` streams JPEG.
+The startup line names the encoder in use; read it after changing the list:
 
-`SELKIES_USE_CPU=true|locked` forces the CPU encoder regardless of `DRI_NODE`. **The
-`|locked` suffix is load-bearing and `locked` alone silently does the opposite.**
-`selkies/settings.py` parses bools as:
-
-```python
-is_locked    = '|locked' in val_str
-base_val_str = val_str.split('|')[0]
-bool_value   = base_val_str in ['true', '1']
+```
+INFO:main:Selkies 2.3.0 starting: websockets transport, Wayland capture, encoder jpeg at 8-240 fps, ...
 ```
 
-A bare `locked` therefore yields `(False, False)` — CPU mode **off** and **unlocked**.
-`|locked` is what stops the browser UI flipping the encoder back to GPU mid-session.
+`SELKIES_USE_CPU=true|locked` forces software encoding whatever `DRI_NODE` says.
+The `|locked` suffix stops the dashboard switching it back, and the value is the part before the `|`: write `true|locked`, not `locked`.
 
 ---
 
 ## Blank flat-colour desktop: the compositor's GPU probe
 
-**Symptom:** the stream connects, capture starts, the encoder runs, the browser decodes
-frames — and every frame is a single flat colour (`#181818` with the default Plasma
-theme). Nothing logs an error downstream.
+**Symptom:** a GPU-less image in a privileged container streams a blank frame, or a single flat colour (`#1b1b1b` with the default Plasma theme), while every process reports up.
 
-**Cause:** there are *two* independent GPU probes, and disarming only the encoder's
-leaves the other one live. pixelflux is itself a **Smithay compositor** — it is the
-`wayland-1` that `kwin_wayland --xwayland` nests inside — and it runs its own
-`auto_gpu` probe, which **defaults to on**. If it finds a render node with no userspace
-driver behind it, it half-initialises GL/GBM and falls back to Pixman:
+**Cause:** a privileged container gets the host's GPU device nodes, `/dev/dri/*` and `/dev/nvidia*`, with no userspace driver behind them.
+selkies' session launcher finds the GPU, cannot use it, and starts an X11 session instead of the Wayland one:
 
 ```
-[Wayland] AUTO_GPU enabled. Selected: /dev/dri/renderD128
-MESA-LOADER: failed to open nvidia-drm: /usr/lib64/gbm/nvidia-drm_gbm.so
-pci id for fd 16: 10de:1e84, driver (null)
-[Wayland] Warning: Failed to bind EGL to Wayland Display: EglExtensionNotSupported
-KMS: DRM_IOCTL_MODE_CREATE_DUMB failed: Permission denied
-[Wayland] GPU Initialization failed: … Falling back to Software Renderer (Pixman).
+GPU: nvidia, unusable: No render node
+[selkies-session] GPU: the compositor cannot reach it; starting X11 so the session keeps it
+INFO:main:Selkies 2.3.0 starting: websockets transport, X11 (:0) capture, ...
 ```
 
-**That fallback is not equivalent to starting in Pixman.** The half-initialised GL state
-means no client buffer is ever imported into the software renderer. kwin composes
-correctly the entire time; nothing downstream can see it. Measured on one such session:
-**1 distinct colour** over 1600x900, **~28 KB of video across ~1800 frames**.
+Fedora KDE has no X11 session, so the stream is blank: 11 distinct colours measured.
+`SELKIES_AUTO_GPU=false`, `AUTO_GPU=false` and deleting `DRI_NODE`/`DRINODE` do not prevent it, because the launcher probes the devices itself.
+`SELKIES_WAYLAND_X11_FALLBACK=false` keeps the Wayland session on the Pixman renderer, but kwin then opens the render node itself and every frame is flat `#1b1b1b`: 4 distinct colours.
 
-So *"capture started + blank frames + idle encoder"* is the signature of **this** bug,
-not of a dead session. Don't go hunting kwin.
-
-**Fix:** `SELKIES_AUTO_GPU=false` (and `AUTO_GPU=false`), which makes the compositor
-never touch `/dev/dri` at all:
+**Fix:** remove the nodes inside the container before any service starts.
+The `coder` target's `/custom-cont-init.d/04-no-gpu.sh` does this as root, for every GPU character device on the container's own `/dev` tmpfs:
 
 ```
-[Wayland] No render node. Initializing Software Renderer (Pixman).
+[custom-init] GPU-less variant: removed 9 GPU device node(s) this container inherited
+GPU: none here
+[Wayland] Renderer: software (Pixman), no render node.
 ```
 
-The same session then paints a full Plasma desktop — **37,744 distinct colours**
-measured. No `MESA-LOADER` errors anywhere either: with no dmabuf global advertised on
-`wayland-1`, kwin and its clients stay on `wl_shm` and never probe the dead node. **This
-stack software-renders correctly; the probe must never be allowed to run.**
-
-`LIBGL_ALWAYS_SOFTWARE=1` should be set too, to keep *applications* (plasmashell,
-Firefox, VS Code, Electron) off a driverless node — but it is defence in depth, **not**
-the fix. On its own it does nothing for the blank stream, because the compositor's probe
-is Rust/Smithay talking to GBM directly, not mesa GL.
+The same container then streams a full Plasma desktop: 37,192 distinct colours.
+A node on any other filesystem, such as a bind mount of the host's `/dev`, is left in place with a warning, and the desktop stays blank.
 
 ### The two variable families have opposite polarity
 
-The two families are read differently, and it is easy to get backwards:
+The hook also clears the GPU variables, which are read differently and are easy to get backwards:
 
-- `DRI_NODE` / `DRINODE` / `SELKIES_RENDER_DRI` are read with **set-ness guards**
-  (`[ -z ${DRI_NODE+x} ]`), so they must be **deleted**. An empty-but-set value still
-  reads as "configured" and suppresses nothing downstream.
-- `SELKIES_AUTO_GPU` / `AUTO_GPU` are read as
-  `os.environ.get("SELKIES_AUTO_GPU") or os.environ.get("AUTO_GPU") or "true"`, so
-  **deleting them turns the probe ON**. They must be present and literally `"false"`.
+- `DRI_NODE` / `DRINODE` / `SELKIES_RENDER_DRI` are read with **set-ness guards** (`[ -z ${DRI_NODE+x} ]`), so they must be **deleted**.
+  An empty-but-set value still reads as "configured".
+- `SELKIES_AUTO_GPU` / `AUTO_GPU` default to on, so **deleting them turns the probe ON**.
+  They must be present and literally `"false"`.
 
-Note also that a **privileged container gets the host's `/dev`**, so "there's no GPU in
-this pod, therefore nothing sets `DRINODE`" is false on any GPU-capable host:
+A **privileged container gets the host's `/dev`**, so "there's no GPU in this pod, therefore nothing sets `DRINODE`" is false on any GPU-capable host:
 
 ```bash
 docker run --rm --privileged <image> -c 'ls -l /dev/dri'
@@ -121,38 +95,30 @@ docker run --rm --privileged <image> -c 'ls -l /dev/dri'
 # (unprivileged: "No such file or directory")
 ```
 
-`init-selkies-config` then autodetects it — its guard only checks that `renderD128`
-exists, `renderD129` does not, and `DRI_NODE` is unset — and writes **both** `DRI_NODE`
-and `DRINODE` into `/run/s6/container_environment`. The `coder` target's
-`/custom-cont-init.d/04-no-gpu.sh` corrects this. That it runs at the right moment was
-verified against the *compiled* s6-rc database, not assumed:
+`init-selkies-config` then autodetects it and writes **both** `DRI_NODE` and `DRINODE` into `/run/s6/container_environment`.
+`/custom-cont-init.d` runs **after** that autodetect and **before** any service, verified against the compiled s6-rc database:
 
 ```
 init-selkies-config → init-video → … → init-custom-files → init-services → svc-*
 s6-rc-db -c <db> all-dependencies init-custom-files | grep -x init-selkies-config   # matches
 ```
 
-i.e. `/custom-cont-init.d` runs **after** the autodetect and **before** any service.
-
 ### Scoring a frame objectively
 
-Eyeballing a dark desktop is unreliable, and there is no server-side screenshot to
-cross-check with: `grim` needs `zwlr_screencopy`, and pixelflux advertises only
-`wl_shm`, `xdg_wm_base`, `zwlr_layer_shell_v1`, `zwlr_data_control_*` and (in GL mode)
-`zwp_linux_dmabuf_v1`. **The browser canvas is the only ground truth.** Read the pixels
-off `#videoCanvas` (`drawImage` → `getImageData` → count distinct RGB): **1 distinct
-colour = the bug, tens of thousands = a real desktop.**
+Eyeballing a dark desktop is unreliable, and there is no server-side screenshot to cross-check with.
+**The browser is the only ground truth.**
+Take a Playwright screenshot of the page and count its distinct colours with `magick shot.png -format '%k' info:`: **single digits = the bug, tens of thousands = a real desktop.**
+Reading the canvas back with `drawImage` no longer works: it returns one colour on a full desktop.
 
-Reproducing a GPU-less cluster deployment locally is much faster than a cluster
-round-trip, and `--privileged` reproduces the `/dev/dri` leak exactly:
+A privileged local container reproduces the leak:
 
 ```bash
 docker run -d --name dt --privileged --shm-size=2gb \
   -p 3010:3000 -p 3011:3001 -e PUID=1000 -e PGID=1000 <image>
 ```
 
-Then open **`https://<host>:3011/`** — it must be HTTPS. On plain `:3000` the client
-refuses to start with `FATAL: Not in a secure context. WebCodecs require HTTPS.`
+Open **`https://<host>:3011/`**; on plain HTTP from another host the client refuses to start with `FATAL: Not in a secure context. WebCodecs require HTTPS.`
+`localhost` counts as secure, so `http://localhost:3010/` works from the same machine.
 
 ---
 
@@ -260,6 +226,10 @@ of exiting. See the next section for why that matters here.
 
 ## `svc-docker` restart loop stacks tmpfs on `/tmp`
 
+From `ls311` the base ships no Docker: in a privileged container with `START_DOCKER=true`, the image default, `svc-docker` downloads static Docker binaries on first start and runs `dockerd`, and it parks on `sleep infinity` if the download fails.
+`init-selkies-config` mounts one tmpfs on `/tmp` for it in that case.
+The restart loop below is how earlier bases failed, and why `k8s` and `coder` remove the service.
+
 The LinuxServer webtop base ships `svc-docker` (an s6 service running
 `/usr/local/bin/dind` → `dockerd`) **enabled by default**.
 Fedora's `moby-engine` does not depend on an OCI runtime, so whether one is present is a
@@ -288,86 +258,34 @@ grep -c " /tmp " /proc/self/mountinfo   # healthy = 1-2, and FLAT over time
 pgrep -x dind                          # should find nothing
 ```
 
-So: any image without the docker toolchain **must** remove the service
-(`rm /etc/s6-overlay/s6-rc.d/user/contents.d/svc-docker`), and any image with it must
-ensure an OCI runtime is present.
-Both are handled by the `INSTALL_DIND` build arg, which removes the service when false
-and [asserts the runtime](image-design.md#docker-in-docker-and-the-oci-runtime-assertion)
-when true.
+On an older base, any image without the docker toolchain must remove the service
+(`rm /etc/s6-overlay/s6-rc.d/user/contents.d/svc-docker`).
+The `INSTALL_DIND` build arg does that when false; when true, `full` [installs a pinned Docker](image-design.md#docker-in-docker).
 
 ---
 
-## nginx exits on the certificate in `/config`
+## selkies exits on the certificate in `/config`
 
-**Symptom:** no desktop and no stream at all; `docker logs` / `kubectl logs` end with
+**Symptom:** no desktop and no stream; both ports refuse connections, `svc-selkies` restarts every few seconds, and the log repeats
 
 ```
-nginx: [emerg] cannot load certificate "/config/ssl/cert.pem": BIO_new_file() failed
+ERROR:server:Certificate or private key file not found or incorrect. To use a self-signed certificate, ...
 ```
 
-or `cannot load certificate key … Permission denied`. nginx serves the stream, so nginx
-refusing to start looks like the whole image is broken.
+**Cause:** selkies self-signs into its `--https-cert` path when that is empty, and reuses whatever it finds there.
+The base points it at `/config/ssl`, which is the user's volume, so the certificate outlives the container and its ownership does not have to match the uid now running.
+A volume written under a different uid leaves `cert.key` (mode 600) unreadable; arbitrary-uid platforms hit this.
 
-**Cause:** the base self-signs into `/config/ssl` on first start and reuses whatever it
-finds there. `/config` is the user's volume, so the certificate outlives the container
-and its ownership does not have to match the uid now running:
-
-- a volume written by an earlier deployment under a different uid leaves `cert.key`
-  (mode 600) unreadable — the `Permission denied` form, and the one arbitrary-uid
-  platforms hit;
-- a `/config` the session cannot write to means the `openssl req` never produced a
-  certificate — the `BIO_new_file()` form.
-
-**Check** which it is before changing anything:
+**Check** before changing anything:
 
 ```bash
-kubectl exec <pod> -- ls -ln /config/ssl   # missing, or owned by a uid that is not yours
+kubectl exec <pod> -- ls -ln /config/ssl   # owned by a uid that is not yours
 kubectl exec <pod> -- id
 ```
 
-**Fix:** delete `/config/ssl` and restart — the init script regenerates it under the
-current uid. The `coder` stage sidesteps the class entirely by generating into `/run/ssl`
-instead; see [TLS material lives in
-/run](image-design.md#tls-material-lives-in-run). On `full` and `k8s` the certificate
-stays in `/config` deliberately, so a browser exception survives a restart.
-
----
-
-## nginx cannot bind :80 as a non-root uid
-
-**Symptom:** no desktop, and
-
-```
-nginx: [emerg] bind() to 0.0.0.0:80 failed (13: Permission denied)
-```
-
-on a cluster that runs the container as an arbitrary uid — while the same image is fine
-under Docker and on k3s.
-
-**Cause:** two things compounding. Fedora's stock `nginx.conf` carries a default
-`server { listen 80; }` block that has nothing to do with the desktop (that is
-`conf.d/default.conf` on 3000/3001), and binding below 1024 needs
-`CAP_NET_BIND_SERVICE` unless `net.ipv4.ip_unprivileged_port_start` is 0. Docker and most
-containerd/kubelet setups set that sysctl to 0; **CRI-O leaves it at 1024**, so the
-runtime decides whether the image works.
-
-**Fix:** the `coder` stage removes the block — [the stock :80 server
-block](image-design.md#the-stock-80-server-block). Elsewhere, either delete the block
-from `/etc/nginx/nginx.conf` or set the sysctl in the pod:
-
-```yaml
-securityContext:
-  sysctls:
-    - name: net.ipv4.ip_unprivileged_port_start
-      value: "0"
-```
-
-Do not add `CAP_NET_BIND_SERVICE` to fix this: [k8s never sets ambient
-capabilities](unprivileged.md#no-capabilities-are-needed), so a non-root process does not
-get it anyway.
-
-**Reproduce it locally** on a runtime that would otherwise hide it:
-`docker run --sysctl net.ipv4.ip_unprivileged_port_start=1024 …`
+**Fix:** delete `/config/ssl` and restart; selkies regenerates it under the current uid.
+The `coder` stage avoids the problem by pointing selkies at `/run/ssl` instead; see [TLS material lives in /run](image-design.md#tls-material-lives-in-run).
+On `full` and `k8s` the certificate stays in `/config`, so a browser exception survives a restart.
 
 ---
 
@@ -407,40 +325,6 @@ that should not differ between stages for a reason this narrow.
 
 ---
 
-## Dashboard loads, then flashes every few seconds
-
-**Symptom:** the selkies web UI appears but reloads on a short cycle, and the nginx error
-log repeats
-
-```
-connect() failed (111: Connection refused) while connecting to upstream,
-upstream: "http://127.0.0.1:8082/api/websockets…"
-```
-
-**Cause:** nginx is fine — it serves the dashboard as static files and only needs selkies
-for the websocket. Port 8082 is selkies' data websocket, so a refusal means **the selkies
-python process is not running**. Confirm before going further:
-
-```bash
-pgrep -af selkies            # nothing = selkies never started
-pgrep -a pulseaudio          # see below
-```
-
-Two ways selkies fails to be there, and they look identical from the browser:
-
-1. **It never started.** `svc-selkies` waits for pulseaudio's pidfile before it execs
-   selkies, and in the stock base that wait is unbounded and pulseaudio's output is
-   discarded — so a pulseaudio that refuses to start silently costs you the desktop. See
-   [when pulseaudio does not start](unprivileged.md#when-pulseaudio-does-not-start). The
-   usual trigger is an unset `PULSE_RUNTIME_PATH` on a non-root deployment.
-2. **It is crash-looping.** selkies logs to the container log, so look for a Python
-   traceback repeating on the same interval as the flashing.
-
-Do not restart selkies to test a fix — [it is the parent of the whole Wayland
-session](#never-restart-selkies-to-fix-the-desktop).
-
----
-
 ## "Waiting for stream" — the VAAPI fd leak
 
 Historical, on the Intel/VAAPI path: plain `x264enc` (VAAPI) **leaked
@@ -452,203 +336,11 @@ Symptom check: sample the `renderD128` fds held by the selkies PID across reconn
 cycles. A healthy encoder stays flat; a leaking one climbs and never releases. There is
 no in-place way to drain the leak — fix the encoder choice instead of restarting.
 
-Mitigation was `SELKIES_ENCODER=x264enc-striped,jpeg` plus
-`SELKIES_USE_CPU=true|locked` to stay on CPU. This is a **VAAPI-specific** code path;
-NVENC is separate, so re-test it fresh rather than assuming it leaks too.
+The mitigation was `SELKIES_USE_CPU=true|locked`, to stay on the CPU.
+This is a **VAAPI-specific** code path; NVENC is separate.
 
-Measured on NVENC (RTX 2070 SUPER) across five browser reconnect cycles: total fds,
-`nvidia`/`dri` fds and dmabufs all flat at 73 / 29 / 8. **NVENC does not leak.** A
-"Waiting for stream" on the NVENC path is the next section, not this one.
-
----
-
-## The desktop restarted and the stream never came back
-
-The browser sits on "Waiting for stream" forever. Everything reports healthy: the pod is
-`Running` with no restarts, `s6-svstat` says every service is `up`, and the logs show a
-complete, successful pipeline start on each connect —
-
-```
-[Wayland] Nvidia Encoder detected. Initializing NVENC...
-[NVENC] Initialized successfully (4:4:4 mode: false).
-[Wayland] Decision: Zero-Copy path active.
-Stream settings active -> Res: 2560x1300 | FPS: 60.0 | ...
-```
-
-— and then no frames, ever. Audio works. The WebSocket is alive and chatty: a 20-second
-connection takes ~800 frames totalling ~10 KB, which is stats and cursor updates with
-**zero video payload**. Forcing damage by launching an app changes nothing.
-
-### Cause
-
-In `PIXELFLUX_WAYLAND` mode selkies is the outer compositor and kwin nests inside it as
-a client. selkies binds its screen capture to the desktop session **once**. Upstream's
-`svc-de/run` waits only for the socket to exist:
-
-```bash
-SOCKET_PATH="${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY:-wayland-1}"
-while [ ! -e "${SOCKET_PATH}" ]; do sleep 0.5; done
-```
-
-That cannot distinguish a fresh selkies from one that already bound an earlier session.
-So when the desktop dies on its own and s6 restarts it, the new kwin connects to the old
-socket, is accepted at the protocol level, and is never captured.
-
-The coupling only exists in one direction: restarting selkies takes the desktop down
-with it, but restarting the desktop leaves selkies untouched. s6 healing `svc-de` is
-precisely what produces the broken state, which is why nothing anywhere reports a fault.
-
-Confirm it by comparing service ages — the desktop far younger than selkies is the tell:
-
-```bash
-s6-svstat -o updownfor /run/service/svc-selkies   # e.g. 682067
-s6-svstat -o updownfor /run/service/svc-de        # e.g. 157764
-```
-
-### Recovery on a running container
-
-Restarting `svc-de` alone does **not** work — verified; it reproduces the same dead
-stream. Restart selkies, which brings the desktop back with it:
-
-```bash
-s6-svc -r /run/service/svc-selkies
-```
-
-This kills every open app, for the reason in
-[never restart selkies](#never-restart-selkies-to-fix-the-desktop). There is no in-place
-way to re-bind the capture.
-
-### The fix carried here
-
-`base` inserts a guard ahead of that socket wait: if the socket already exists **and**
-selkies has been up more than 60 seconds, the desktop is starting against a selkies
-that served an earlier session, so it restarts selkies and exits rather than joining a
-pairing that cannot stream. s6 brings the desktop back behind it. The guard lives in
-`run` rather than `finish` so it never executes during container shutdown, and the
-60-second floor is what stops it from firing on its own restart — at boot the two start
-seconds apart.
-
-The chart's probes carry the same check independently, so an older image still recovers:
-see `probes.sessionCommand` in `values.yaml`.
-
----
-
-## No audio: the output sink was never created
-
-The desktop is otherwise perfect — video streams, apps run, the browser's audio toggle
-does nothing. `docker logs` shows one line repeating on every browser connect:
-
-```
-[pcmflux] Attempting to connect to PulseAudio device: output.monitor (latency 10ms)
-[pcmflux] SUCCESS: Connected to PulseAudio.
-[pcmflux] ERROR: PulseAudio source not found: 'output.monitor'
-ERROR:data_websocket:Failed to start pcmflux audio pipeline: audio capture failed to start
-```
-
-Note the two lines are not contradictory: pcmflux connects to the **server** fine, then
-fails to find the **source**. PulseAudio itself is healthy throughout, which is what
-sends people looking in the wrong place.
-
-selkies records the monitor of a null sink named `output`. Confirm it is missing:
-
-```bash
-pactl list short sinks     # expect: output, input.  Bug: a lone `auto_null`
-pactl list short sources   # expect: output.monitor
-pactl list short modules   # bug: nothing past the stock default.pa modules
-```
-
-**`auto_null` is the tell.** It is `module-always-sink`'s fallback, loaded only when no
-sink exists at all — so its presence proves the setup never ran, rather than having run
-and produced something wrong. Applications happily play into it and are never captured.
-
-### Cause
-
-Upstream's `svc-selkies/run` created the sinks like this:
-
-```bash
-if [ ! -f '/dev/shm/audio.lock' ]; then
-  until [ -f /defaults/pid ]; do sleep .5; done   # (1)
-  pactl load-module module-null-sink sink_name="output" ...
-  pactl load-module module-null-sink sink_name="input"  ...
-  touch /dev/shm/audio.lock                        # (2)
-fi
-```
-
-Two defects compound:
-
-1. **The pidfile is not readiness.** PulseAudio writes it early in startup, before
-   `module-native-protocol-unix` opens the socket. Lose that race and both `pactl` calls
-   fail.
-2. **The lock is stamped regardless of outcome.** Nothing checks the exit status, so a
-   lost race is latched for the life of the container, and the retry that would fix it
-   never happens.
-
-Because it is a race, it is intermittent: the same image can boot fine a hundred times
-and fail on the hundred-and-first. Nothing has to change for it to start happening.
-
-### The fix carried here
-
-`base` replaces the whole block with `/usr/local/bin/selkies-audio-setup`, which:
-
-- waits for **`pactl info` to succeed** — the server answering, not a file existing —
-  bounded at 60s, and resolves the socket from `PULSE_RUNTIME_PATH` rather than a
-  hardcoded path;
-- creates each sink only if absent, so it is idempotent;
-- **only touches the lock once `output.monitor` actually exists**, so a failure is
-  retried on the next start instead of being frozen in;
-- logs what it did either way.
-
-`base` also stops discarding pulseaudio's stderr (`--log-level=0` keeps it to errors),
-because the original block's failure was completely invisible in `docker logs`.
-
-### Recovering a running container without restarting it
-
-Restarting the container fixes it, but selkies parents the whole Wayland session, so that
-kills every open app — see [never restart selkies](#never-restart-selkies-to-fix-the-desktop).
-Create the sinks in place instead:
-
-```bash
-docker exec -u abc <container> env PULSE_RUNTIME_PATH=/defaults sh -c '
-  pactl load-module module-null-sink sink_name=output sink_properties=device.description=output
-  pactl load-module module-null-sink sink_name=input  sink_properties=device.description=input
-  pactl set-default-sink output
-  for i in $(pactl list short sink-inputs | cut -f1); do pactl move-sink-input $i output; done'
-```
-
-`auto_null` unloads itself as soon as a real sink appears, and already-running streams
-have to be moved across explicitly — they stay on the old sink otherwise. Audio resumes
-on the next browser reconnect, since capture only starts when a client sends
-`START_AUDIO`.
-
----
-
-## The desktop takes minutes to start, and the pod restart-loops
-
-**Symptom:** a privileged pod takes several minutes to bring up the stream, then the startup probe kills it and the cycle repeats.
-The log shows audio setup failing late, and selkies waiting on a compositor socket that appears only just before the restart:
-
-```
-[audio-setup] failed to create null sink 'output'
-[audio-setup] output.monitor missing after setup; audio capture will fail
-WARNING:server:Wayland compositor socket did not come up within its startup window
-```
-
-**Cause:** the base runs a system D-Bus, and rtkit's D-Bus activation file is installed with it.
-pulseaudio cannot raise its sink threads to realtime itself, so it asks RealtimeKit over that bus.
-The bus activates `rtkit-daemon`, and in a privileged pod the activated daemon can stop answering.
-Every request then waits out the 25 s D-Bus timeout while pulseaudio's main thread blocks on it, so each `pactl` call times out.
-Whether a start is hit is a race: a pulseaudio that starts before the bus exists fails its requests at once and comes up normally.
-
-**Check:**
-
-```bash
-time dbus-send --system --print-reply --dest=org.freedesktop.RealtimeKit1 \
-  /org/freedesktop/RealtimeKit1 org.freedesktop.DBus.Properties.Get \
-  string:org.freedesktop.RealtimeKit1 string:MaxRealtimePriority   # 25 s and NoReply = this bug
-```
-
-**Fix:** the image removes `/usr/share/dbus-1/system-services/org.freedesktop.RealtimeKit1.service`, so realtime requests fail at once and every client carries on at normal priority.
-On an image without the fix, a `/custom-cont-init.d` hook deleting that file does the same.
+Measured on NVENC (RTX 2070 SUPER) across five browser reconnect cycles: total fds, `nvidia`/`dri` fds and dmabufs all flat at 73 / 29 / 8.
+**NVENC does not leak.**
 
 ---
 
@@ -720,14 +412,14 @@ Firefox is not reaching it.
 
 ## Never restart selkies to fix the desktop
 
-In pixelflux/Wayland mode (`PIXELFLUX_WAYLAND=true`), **selkies is the parent of the
-whole Wayland session.** Restarting it — or the container — tears down and recreates the
-desktop, killing every open app.
+`svc-selkies` runs `selkies session`, which starts the desktop session as its own child.
+Restarting the service, or the container, tears down and recreates the desktop and kills every open app.
 
-`svc-de` (kwin + plasma) and `svc-selkies` are separate s6 services, and kwin is *not* a
-process-child of selkies, so it looks safe to bounce selkies alone. **It is not** —
-doing so still takes Plasma down (observed twice). The process-tree independence is
-misleading; there is an s6-rc/capture coupling.
+When the desktop exits on its own, selkies starts it again and keeps streaming; there is nothing to restart:
+
+```
+[selkies-session] the desktop exited with status 0; starting it again
+```
 
 ---
 
@@ -788,67 +480,21 @@ Keep that subnet and `DIND_ADDRESS_POOL` apart, or the fix becomes the bug.
 ## Stuck modifier key
 
 **Symptom:** the desktop behaves as if a modifier is held.
-Clicks rubber-band-select (Shift), shortcuts fire (Ctrl), menus no-op (Alt), or every
-letter types uppercase.
-Tapping the key in the browser, clicking away from the stream and reloading the tab all
-leave it held.
+Clicks rubber-band-select (Shift), shortcuts fire (Ctrl) or menus no-op (Alt).
 
-**Fix:** send `kr` on the selkies websocket.
+**On selkies 2.3 this clears itself within about two seconds.**
+While a key is down, the browser client repeats it to the server as a `kh` heartbeat every 100 ms, and the server releases any key whose heartbeat has stopped for about two seconds.
+The client also sends `kr` (release every key) when the browser window gains or loses focus.
+If a modifier stays held past that, switch away from the browser window and back.
 
-```bash
-/lsiopy/bin/python3 - <<'PY'
-import asyncio, websockets
-async def main():
-    async with websockets.connect("ws://127.0.0.1:8082/api/websockets") as ws:
-        await ws.send("kr")
-        await asyncio.sleep(0.5)
-asyncio.run(main())
-PY
-```
+`kr` releases only the keys of the connection that sends it, so sending it from a second websocket, as the selkies 2.0 workaround did, has no effect on the browser's keys.
 
-`kr` reaches `reset_keyboard()` in selkies' `input_handler.py`, which injects a key-up for
-each of Ctrl, Shift, Alt, Meta and AltGr directly into the Wayland seat.
-Caps Lock (keysym `65509`) is not in that list, so `kr` leaves it latched; toggle it with a
-`kd,65509` then `ku,65509` pair on the same socket.
+**Check with a terminal, not the case of a letter.**
+selkies 2.3 types the exact keysym the client sends and adjusts Shift to match, so a held Shift does not uppercase letters.
+In Konsole, `cat -v` then Enter prints `^[OM` while Shift is held and a plain newline once it is released.
 
-**Trigger:** a paste large enough to raise an application's paste confirmation dialog.
-Konsole pastes on `Ctrl+Shift+V` and asks before a large one; the dialog takes focus while
-Shift is still down, so the browser never sends the `keyup`.
-
-**Why the browser cannot clear it afterwards:** the selkies client discards a keyup for any
-key it is not already tracking as down.
-
-```javascript
-if(!(t in this._keyDownList)) return;      // selkies-core.js, _sendKeyEvent
-```
-
-The dialog clears `_keyDownList` while the server still holds the modifier, so every later
-tap of that key is dropped before it reaches the wire.
-`resetKeyboard()` is bound to window `blur`, and replays only `_keyDownList`.
-
-**The X modifier mask is not a valid check.**
-Xwayland receives modifier updates only while an X11 client holds keyboard focus, so with a
-Wayland application focused the mask freezes at its last value.
-It has read `0x1` on a session that was already clear, and `0x0` on one that was still
-stuck.
-Read the case of a typed character instead.
-
-**What does not work:**
-
-- **XTEST, so `xdotool` and `xmodmap`.**
-  Xwayland runs here without `-enable-ei-portal`
-  (`tr '\0' ' ' < /proc/$(pgrep -x Xwayland)/cmdline`), so synthetic input reaches only
-  Xwayland's own clients.
-  Konsole, Plasma and every other Wayland-native application never see it.
-- **pixelflux `computer_use` `key` and `hold_key`.**
-  Both answer `{"result":"ok"}` without landing.
-  Only `type` reaches the session, and it does not change modifier state.
-- **kwin's keyboard configuration.**
-  The keymap comes from selkies' virtual keyboard, so kwin ignores layouts added to
-  `kxkbrc`, and neither `switchToNextLayout` nor `reconfigure` clears the latch.
-- **`wtype`.**
-  kwin disables the Wayland virtual-keyboard protocol
-  (`Compositor does not support the virtual keyboard protocol`).
+**Trigger seen on selkies 2.0:** a paste large enough to raise an application's paste confirmation dialog.
+Konsole pastes on `Ctrl+Shift+V` and asks before a large one; the dialog takes focus while Shift is still down, the client drops the keyup, and before 2.3 nothing released the key on the server.
 
 Host input devices visible inside a privileged container are a red herring.
 kwin holds a `/memfd:eis keymap` fd and no `/dev/input/event*` fds
@@ -875,70 +521,26 @@ Wayland clients use `WAYLAND_DISPLAY=wayland-0` (kwin); pixelflux is `wayland-1`
 
 ## Upstream patches carried here, and when to delete them
 
-The `Dockerfile` carries three patches that are **workarounds for upstream bugs, not
-choices**. All are guarded so **the build fails once the bug is gone** — that failure
-is the removal signal, not a regression. Do not "fix" a guard failure by loosening the
-guard.
-
-(The kwin `--no-lockscreen` removal and the lock-on-startup injection are a *different*
-category — deliberate behaviour changes, and they stay.)
+The `Dockerfile` carries one workaround for an upstream bug.
+Every other patch changes behaviour on purpose (the lock screen, clipit, kontinue) or adapts the image to a deployment (`coder`, unprivileged, NVIDIA on `k8s`).
 
 | # | Patch | Stage | Delete when |
 |---|-------|-------|-------------|
-| 1 | audio sink setup replaced by `selkies-audio-setup` | `base` | upstream's block stops waiting on `/defaults/pid`, or follows `PULSE_RUNTIME_PATH` |
-| 2 | `svc-de` restarts selkies rather than joining a stale capture | `base` | `svc-de/run` checks the socket belongs to a selkies that has not already bound a session |
-| 3 | rtkit's D-Bus activation file removed | `base` | the base stops shipping a system bus, or an activated `rtkit-daemon` answers reliably in a privileged pod |
+| 1 | `/clipit-startup.sh` starts `xembedsniproxy` once Xwayland and the tray watcher exist | `base` | the base's own `xembedsniproxy &` in `start_session()` survives |
 
-### 1. audio sink setup
+### 1. `xembedsniproxy`
 
-Upstream's `svc-selkies/run` waits for `/defaults/pid` with no timeout before it creates the sinks.
-With `PULSE_RUNTIME_PATH` set anywhere else, as the unprivileged variant requires, that file is never written and selkies never starts.
-Its readiness wait after the pidfile is 5 seconds, and a sink failure is not retried until selkies restarts.
-Full analysis:
-[no audio](#no-audio-the-output-sink-was-never-created).
+`start_session()` launches `xembedsniproxy` as soon as kwin's Wayland socket exists, before Xwayland answers, and the proxy aborts with no X server.
+Without it clipit's tray icon never reaches Plasma's tray.
+The startup script starts the proxy only if none is running, so it is harmless once upstream's launch survives.
 
-The whole block is replaced with `/usr/local/bin/selkies-audio-setup`, which waits up to 60 seconds on `pactl info` against `PULSE_RUNTIME_PATH` and latches the lock only once `output.monitor` exists.
-Three guards hold it to the exact upstream shape, the `# Default sink setup` comment, the
-`until [ -f /defaults/pid ]` loop, and the `touch /dev/shm/audio.lock`, so any rework
-upstream fails the build.
-
-Check whether it can go:
+Check whether it can go, on a running container of the new base:
 
 ```bash
-docker run --rm --entrypoint sh lscr.io/linuxserver/webtop:fedora-kde-<newtag> -c \
-  'sed -n "/^# Default sink setup$/,/^fi$/p" /etc/s6-overlay/s6-rc.d/svc-selkies/run'
+p=$(pgrep -x xembedsniproxy); ps -o args= -p $(ps -o ppid= -p "$p")
+# bash /clipit-startup.sh   -> upstream's launch died; keep the patch
+# bash -c start_session ... -> upstream's launch survived; the patch can go
 ```
-
-Delete the patch only if the pidfile wait is gone or follows `PULSE_RUNTIME_PATH`.
-Upstream already checks `pactl info` and makes the `touch` conditional on both sinks loading.
-
-### 2. `svc-de` rebuilds the pair instead of joining a stale capture
-
-Upstream's `svc-de/run` treats the existence of selkies' compositor socket as permission
-to start, which cannot tell a fresh selkies from one that already bound its capture to
-an earlier desktop. Full analysis:
-[the desktop restarted](#the-desktop-restarted-and-the-stream-never-came-back).
-
-Three guards hold it to the upstream shape — the `SOCKET_PATH` assignment, the
-`while [ ! -e "${SOCKET_PATH}" ]` wait, and the absence of any `svc-selkies` reference in
-the file — so any rework upstream fails the build.
-
-```bash
-docker run --rm --entrypoint sh lscr.io/linuxserver/webtop:fedora-kde-<newtag> -c \
-  'grep -c svc-selkies /etc/s6-overlay/s6-rc.d/svc-de/run'
-```
-
-If that count is **non-zero**, upstream has taken a view on the coupling: read what it
-does before deleting this. Only drop the patch if a desktop restarting alone either
-restarts selkies or re-binds the capture — reconnecting to the socket is not enough, and
-is exactly the behaviour that fails.
-
-### 3. rtkit activation
-
-Full analysis: [the desktop takes minutes to start](#the-desktop-takes-minutes-to-start-and-the-pod-restart-loops).
-The guard requires the activation file to exist, so a base that stops shipping it fails the build.
-Not root-caused: run by hand as root in the same pod, `rtkit-daemon` answers in milliseconds, and so does a later activation once the bus has settled.
-Re-test before deleting the patch, in a privileged pod, by restoring the file and restarting the container several times.
 
 ### Bumping the base pin
 
@@ -1005,8 +607,7 @@ Size it for the work: a full copy of the image plus BuildKit's cache, not just t
 that bit here: a config *test* creates `/run/nginx.pid` and empty nginx logs, root-owned,
 which then ship in the image and break an unprivileged container that has no `emptyDir`
 masking `/run`. Anything run as a build-time check needs its side effects deleted in the
-same instruction — see [nginx as a non-root
-master](unprivileged.md#nginx-as-a-non-root-master).
+same instruction.
 
 **Flatpak steps need an entitlement.** `desktop`, `full` and `k8s` install flatpaks,
 whose deploy step uses bwrap, so they need

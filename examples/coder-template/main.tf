@@ -250,14 +250,11 @@ resource "kubernetes_pod" "main" {
       }
 
       # LSIO_NON_ROOT_USER skips init-adduser's usermod/groupmod; NO_GAMEPAD skips the
-      # /dev/input mknod, which needs CAP_MKNOD. PULSE_RUNTIME_PATH is REQUIRED: the base
-      # bakes /defaults, which pulseaudio cannot chown unprivileged, so it restart-loops
-      # and the session has no audio. docs/unprivileged.md#pulseaudio
+      # /dev/input mknod, which needs CAP_MKNOD.
       dynamic "env" {
         for_each = local.unprivileged ? {
           LSIO_NON_ROOT_USER = "true"
           NO_GAMEPAD         = "1"
-          PULSE_RUNTIME_PATH = "/run/pulse"
         } : {}
         content {
           name  = env.key
@@ -306,12 +303,12 @@ resource "kubernetes_pod" "main" {
       }
 
       # The image bakes these already; repeated because getting them wrong is silent
-      # and expensive, and an explicit template is easier to audit. Plain `x264enc` is
-      # the HARDWARE path, so it is simply wrong here. DRINODE/DRI_NODE stay unset.
+      # and expensive, and an explicit template is easier to audit. An encoder name selkies
+      # does not know drops the stream to JPEG. DRINODE/DRI_NODE stay unset.
       # docs/troubleshooting.md#the-encoder-model-read-this-first
       env {
         name  = "SELKIES_ENCODER"
-        value = "x264enc-striped,jpeg"
+        value = "h264enc,jpeg"
       }
       # "true|locked", NOT "locked" -- a bare "locked" parses to CPU mode OFF and
       # unlocked, the exact opposite. The suffix stops the browser UI flipping it back.

@@ -15,7 +15,7 @@
 
 # Pinned, not rolling: the rolling tag relocates the session scripts these seds patch.
 # docs/image-design.md#the-base-pin
-ARG WEBTOP_BASE_IMAGE=lscr.io/linuxserver/webtop:fedora-kde-81652d91-ls310
+ARG WEBTOP_BASE_IMAGE=lscr.io/linuxserver/webtop:fedora-kde-0d97c886-ls314
 
 
 # =============================================================================
@@ -93,9 +93,6 @@ RUN ARCH="${TARGETARCH:-amd64}" && \
 	oc version --client >/dev/null && \
 	argocd version --client >/dev/null
 
-# abc/root ship with an empty shell field, which makes xterm warn and fall back.
-RUN usermod -s /bin/bash root && usermod -s /bin/bash abc
-
 # Trust CA certificates mounted at $CA_CERT_DIR. Runs 00- because everything that talks
 # to the network is downstream of it. Always exits 0 -- a failing cont-init script takes
 # the container down with it. Rationale and behaviour: certs/README.md
@@ -172,119 +169,6 @@ RUN chmod 0755 /custom-cont-init.d/00-ca-certs.sh && \
 
 # Declared for discoverability in `docker inspect`; the script defaults to it anyway.
 ENV CA_CERT_DIR=/certs
-
-# Strip DISPLAY from kwin: it never needs it, and a stale value could deadlock GL init.
-# Insurance against a regression, not a live bug. docs/image-design.md#kwin-display-strip
-RUN grep -q 'kwin_wayland --no-lockscreen --xwayland &' /defaults/startwm_wayland.sh && \
-	sed -i 's/kwin_wayland --no-lockscreen --xwayland/env -u DISPLAY kwin_wayland --no-lockscreen --xwayland/' /defaults/startwm_wayland.sh && \
-	grep -q 'env -u DISPLAY kwin_wayland --no-lockscreen --xwayland' /defaults/startwm_wayland.sh
-
-# The base discards pulseaudio's output, so a pulseaudio that will not start is invisible
-# -- and the sink setup below depends on it. --log-level=0 keeps this to errors only.
-# docs/troubleshooting.md#no-audio-the-output-sink-was-never-created
-RUN grep -q -- '--exit-idle-time=-1 > /dev/null 2>&1' /etc/s6-overlay/s6-rc.d/svc-pulseaudio/run && \
-	sed -i 's|--exit-idle-time=-1 > /dev/null 2>&1|--exit-idle-time=-1|' \
-		/etc/s6-overlay/s6-rc.d/svc-pulseaudio/run && \
-	! grep -q '/dev/null' /etc/s6-overlay/s6-rc.d/svc-pulseaudio/run && \
-	bash -n /etc/s6-overlay/s6-rc.d/svc-pulseaudio/run
-
-# selkies captures audio from a null sink named `output`, created once per container by
-# svc-selkies. Upstream's block gets two things wrong and loses all audio when it does:
-# it treats pulseaudio's pidfile as readiness (written before the socket accepts), and it
-# stamps its once-only lock unconditionally -- so a lost race latches "no audio" for the
-# life of the container, silently. Replaced wholesale.
-# docs/troubleshooting.md#no-audio-the-output-sink-was-never-created
-RUN cat > /usr/local/bin/selkies-audio-setup <<'EOF'
-#!/usr/bin/with-contenv bash
-# Create the null sinks selkies captures from. Idempotent; safe to re-run.
-LOCK=/dev/shm/audio.lock
-RUNTIME="${PULSE_RUNTIME_PATH:-/defaults}"
-
-[ -f "${LOCK}" ] && exit 0
-
-# Readiness is the server answering, not a pidfile existing.
-ready=false
-for i in $(seq 1 120); do
-  if s6-setuidgid abc pactl info >/dev/null 2>&1; then
-    ready=true
-    break
-  fi
-  sleep .5
-done
-
-if [ "${ready}" != true ]; then
-  echo "[audio-setup] pulseaudio not answering on ${RUNTIME} after 60s; no audio" >&2
-  exit 0
-fi
-
-for sink in output input; do
-  if s6-setuidgid abc pactl list short sinks 2>/dev/null | cut -f2 | grep -qx "${sink}"; then
-    continue
-  fi
-  s6-setuidgid abc pactl load-module module-null-sink \
-    sink_name="${sink}" \
-    sink_properties=device.description="${sink}" >/dev/null 2>&1 || \
-    echo "[audio-setup] failed to create null sink '${sink}'" >&2
-done
-
-# selkies records output.monitor. Only latch the lock once it actually exists, so a
-# failure here is retried on the next start instead of being frozen in.
-if s6-setuidgid abc pactl list short sources 2>/dev/null | cut -f2 | grep -qx 'output.monitor'; then
-  s6-setuidgid abc pactl set-default-sink output >/dev/null 2>&1
-  touch "${LOCK}"
-  echo "[audio-setup] null sinks ready; capture source is output.monitor"
-else
-  echo "[audio-setup] output.monitor missing after setup; audio capture will fail" >&2
-fi
-
-exit 0
-EOF
-RUN chmod 0755 /usr/local/bin/selkies-audio-setup && \
-	bash -n /usr/local/bin/selkies-audio-setup && \
-	SELKIES_RUN=/etc/s6-overlay/s6-rc.d/svc-selkies/run && \
-	grep -q '^# Default sink setup$' "$SELKIES_RUN" && \
-	grep -q 'until \[ -f /defaults/pid \]; do' "$SELKIES_RUN" && \
-	grep -q 'touch /dev/shm/audio.lock' "$SELKIES_RUN" && \
-	sed -i '/^# Default sink setup$/,/^fi$/c\/usr/local/bin/selkies-audio-setup' "$SELKIES_RUN" && \
-	! grep -q 'audio.lock' "$SELKIES_RUN" && \
-	! grep -q '/defaults/pid' "$SELKIES_RUN" && \
-	grep -q '^/usr/local/bin/selkies-audio-setup$' "$SELKIES_RUN" && \
-	bash -n "$SELKIES_RUN"
-
-# svc-de waits only for selkies' compositor socket to exist, which cannot distinguish a
-# fresh selkies from one that already bound its capture to an earlier session. Restart
-# selkies instead, so the pair is rebuilt together.
-# docs/troubleshooting.md#the-desktop-restarted-and-the-stream-never-came-back
-RUN cat > /tmp/de-capture-guard <<'EOF'
-  # selkies binds screen capture to the desktop session once, so a DE starting against a
-  # selkies that already served an earlier session reconnects but is never captured --
-  # the stream is dead while every service reports up. Rebuild the pair instead.
-  if [ -e "${SOCKET_PATH}" ] && \
-     [ "$(s6-svstat -o up /run/service/svc-selkies 2>/dev/null)" = "true" ] && \
-     [ "$(s6-svstat -o updownfor /run/service/svc-selkies 2>/dev/null || echo 0)" -gt 60 ]; then
-    echo "[svc-de] ${SOCKET_PATH} predates this session; restarting svc-selkies to rebuild capture"
-    s6-svc -r /run/service/svc-selkies
-    sleep 5
-    exit 1
-  fi
-EOF
-RUN DE_RUN=/etc/s6-overlay/s6-rc.d/svc-de/run && \
-	grep -qF 'SOCKET_PATH="${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY:-wayland-1}"' "$DE_RUN" && \
-	grep -qF 'while [ ! -e "${SOCKET_PATH}" ]; do' "$DE_RUN" && \
-	! grep -qF 'svc-selkies' "$DE_RUN" && \
-	sed -i '/^  SOCKET_PATH=/r /tmp/de-capture-guard' "$DE_RUN" && \
-	rm -f /tmp/de-capture-guard && \
-	grep -qF 's6-svc -r /run/service/svc-selkies' "$DE_RUN" && \
-	[ "$(grep -cF 'svc-selkies' "$DE_RUN")" = "4" ] && \
-	bash -n "$DE_RUN"
-
-# The base's system bus activates rtkit-daemon on demand, and in a privileged pod it can wedge,
-# so every realtime request waits out a 25 s D-Bus timeout and pulseaudio stalls the desktop's
-# start. Without activation the requests fail at once. docs/troubleshooting.md#the-desktop-takes-minutes-to-start-and-the-pod-restart-loops
-RUN f=/usr/share/dbus-1/system-services/org.freedesktop.RealtimeKit1.service && \
-	test -f "$f" && \
-	rm -f "$f" && \
-	test ! -e "$f"
 
 # clipit is a clipboard manager; nothing in this session reads /etc/xdg/autostart, so its
 # packaged autostart entry never fires. docs/image-design.md#clipboard-history-with-clipit
@@ -535,6 +419,21 @@ echo "[custom-init] wrote Firefox VAAPI prefs (AV1 disabled: ${FIREFOX_DISABLE_A
   echo "[custom-init] WARNING: MOZ_DISABLE_RDD_SANDBOX unset; the RDD process cannot open /dev/dri and decode stays on the CPU" >&2
 EOF
 
+# The runtime injects the GBM backend into the node's libdir; Fedora's libgbm only
+# searches /usr/lib64/gbm, so without a link there kwin falls back to software rendering.
+# docs/image-design.md#nvidia-libraries-land-in-the-wrong-libdir
+RUN cat > /custom-cont-init.d/06-nvidia-gbm-link.sh <<'EOF'
+#!/bin/bash
+ALLOC=$(find /usr/lib /usr/lib64 -name 'libnvidia-allocator.so.1' 2>/dev/null | head -1)
+if [ -z "${ALLOC}" ]; then
+  echo "[custom-init] libnvidia-allocator not found; GPU GBM unavailable"
+  exit 0
+fi
+mkdir -p /usr/lib64/gbm
+ln -sf "${ALLOC}" /usr/lib64/gbm/nvidia-drm_gbm.so
+echo "[custom-init] linked nvidia GBM backend -> ${ALLOC}"
+EOF
+
 # Passwords are applied at container start, never baked into a layer. The heredoc
 # delimiter is QUOTED so ${USER_PASSWORD} stays literal and expands at runtime.
 RUN cat > /custom-cont-init.d/01-set-passwords.sh <<'EOF'
@@ -586,8 +485,10 @@ EOF
 # Activate or discard the scripts above, per the ARGs. Dropping --no-lockscreen is what
 # makes kwin register the ScreenSaver service at all.
 RUN chmod 0755 /custom-cont-init.d/02-nvidia-proc-unmount.sh \
+		/custom-cont-init.d/06-nvidia-gbm-link.sh \
 		/custom-cont-init.d/08-nvidia-egl-x11.sh /custom-cont-init.d/09-firefox-vaapi.sh && \
 	bash -n /custom-cont-init.d/02-nvidia-proc-unmount.sh && \
+	bash -n /custom-cont-init.d/06-nvidia-gbm-link.sh && \
 	bash -n /custom-cont-init.d/08-nvidia-egl-x11.sh && \
 	bash -n /custom-cont-init.d/09-firefox-vaapi.sh && \
 	if [ "${ENABLE_NVIDIA_FLATPAK_GL}" = "true" ]; then \
@@ -599,7 +500,7 @@ RUN chmod 0755 /custom-cont-init.d/02-nvidia-proc-unmount.sh \
 	if [ "${ENABLE_LOCK_SCREEN}" = "true" ]; then \
 		chmod 0755 /lock-on-startup.sh && \
 		bash -n /lock-on-startup.sh && \
-		grep -q 'env -u DISPLAY kwin_wayland --no-lockscreen --xwayland' /defaults/startwm_wayland.sh && \
+		[ "$(grep -c 'kwin_wayland --no-lockscreen --xwayland &$' /defaults/startwm_wayland.sh)" = "1" ] && \
 		sed -i 's/kwin_wayland --no-lockscreen --xwayland/kwin_wayland --xwayland/' /defaults/startwm_wayland.sh && \
 		[ "$(grep -c '^  plasmashell &$' /defaults/startwm_wayland.sh)" = "1" ] && \
 		sed -i 's|^\( *\)plasmashell &$|\1bash /lock-on-startup.sh \&\n\1plasmashell \&|' /defaults/startwm_wayland.sh && \
@@ -644,14 +545,28 @@ ENV PRIVATE_REGISTRY=""
 
 RUN if [ -n "${FULL_PACKAGES}" ]; then dnf install -y ${FULL_PACKAGES}; fi && dnf clean all
 
-# The base's OCI runtime is ASSERTED, not installed: without one dockerd restart-loops
-# every ~4s, and each start stacks another tmpfs on /tmp that nothing unmounts.
-# INSTALL_DIND=false REMOVES the service, which is mandatory for any image without the
-# toolchain. docs/image-design.md#docker-in-docker-and-the-oci-runtime-assertion
+# Static docker, buildx and compose, pinned: upstream's svc-docker fetches the latest at
+# every container start unless dockerd is already on PATH. INSTALL_DIND=false removes the
+# service instead. docs/image-design.md#docker-in-docker
+ARG DOCKER_VERSION=29.10.2
+ARG BUILDX_VERSION=0.39.1
+ARG COMPOSE_VERSION=5.8.1
+ARG TARGETARCH
 RUN if [ "${INSTALL_DIND}" = "true" ]; then \
-		dnf install -y docker-buildx && dnf clean all && \
-		{ command -v runc || command -v crun; } >/dev/null && \
-		ln -sf /usr/bin/tini-static /usr/local/bin/docker-init && \
+		grep -q '^if ! command -v dockerd > /dev/null; then$' /etc/s6-overlay/s6-rc.d/svc-docker/run && \
+		case "${TARGETARCH:-amd64}" in amd64) UARCH=x86_64 ;; arm64) UARCH=aarch64 ;; esac && \
+		curl -fsSL "https://download.docker.com/linux/static/stable/${UARCH}/docker-${DOCKER_VERSION}.tgz" \
+			| tar -xzf - -C /usr/local/bin --strip-components=1 && \
+		mkdir -p /usr/local/lib/docker/cli-plugins && \
+		curl -fsSL -o /usr/local/lib/docker/cli-plugins/docker-buildx \
+			"https://github.com/docker/buildx/releases/download/v${BUILDX_VERSION}/buildx-v${BUILDX_VERSION}.linux-${TARGETARCH:-amd64}" && \
+		curl -fsSL -o /usr/local/lib/docker/cli-plugins/docker-compose \
+			"https://github.com/docker/compose/releases/download/v${COMPOSE_VERSION}/docker-compose-linux-${UARCH}" && \
+		chmod 0755 /usr/local/lib/docker/cli-plugins/docker-buildx /usr/local/lib/docker/cli-plugins/docker-compose && \
+		dockerd --version | grep -qF "${DOCKER_VERSION}" && \
+		runc --version >/dev/null && containerd --version >/dev/null && test -x /usr/local/bin/docker-init && \
+		docker buildx version | grep -qF "v${BUILDX_VERSION}" && \
+		docker compose version | grep -qF "v${COMPOSE_VERSION}" && \
 		mkdir -p /etc/docker && \
 		printf '{"features": {"containerd-snapshotter": false}, "default-address-pools": [{"base": "%s", "size": %s}]}\n' \
 			"${DIND_ADDRESS_POOL}" "${DIND_ADDRESS_POOL_SIZE}" > /etc/docker/daemon.json && \
@@ -693,7 +608,7 @@ RUN if [ "${INSTALL_SSHD}" = "true" ]; then \
 			"Port ${SSHD_PORT}" \
 			'HostKey /config/.ssh/host_keys/ssh_host_ed25519_key' \
 			'HostKey /config/.ssh/host_keys/ssh_host_rsa_key' \
-			'PidFile /run/sshd_local.pid' \
+			'PidFile none' \
 			'UsePAM no' \
 			'PasswordAuthentication no' \
 			'PermitRootLogin no' \
@@ -738,42 +653,6 @@ RUN if [ -n "${K8S_PACKAGES}" ]; then dnf install -y ${K8S_PACKAGES}; fi && dnf 
 # No docker toolchain here, so the service must go or dockerd restart-loops.
 RUN rm -f /etc/s6-overlay/s6-rc.d/user/contents.d/svc-docker && \
 	test ! -e /etc/s6-overlay/s6-rc.d/user/contents.d/svc-docker
-
-# The runtime injects the GBM backend into the node's libdir; Fedora's libgbm only
-# searches /usr/lib64/gbm, so without a link there kwin falls back to software rendering.
-# docs/image-design.md#nvidia-libraries-land-in-the-wrong-libdir
-RUN cat > /custom-cont-init.d/06-nvidia-gbm-link.sh <<'EOF'
-#!/bin/bash
-ALLOC=$(find /usr/lib /usr/lib64 -name 'libnvidia-allocator.so.1' 2>/dev/null | head -1)
-if [ -z "${ALLOC}" ]; then
-  echo "[custom-init] libnvidia-allocator not found; GPU GBM unavailable"
-  exit 0
-fi
-mkdir -p /usr/lib64/gbm
-ln -sf "${ALLOC}" /usr/lib64/gbm/nvidia-drm_gbm.so
-echo "[custom-init] linked nvidia GBM backend -> ${ALLOC}"
-EOF
-
-# NVIDIA's vendor libraries resolve their core libraries relative to their own libdir
-# rather than through ldconfig, so an injection into a foreign libdir yields EGL/GL that
-# initialises and renders black.
-# docs/image-design.md#nvidia-libraries-land-in-the-wrong-libdir
-RUN cat > /custom-cont-init.d/07-nvidia-glcore-links.sh <<'EOF'
-#!/bin/bash
-n=0
-for base in eglcore glcore glsi tls glvkspirv rtcore gpucomp; do
-  f=$(find /usr/lib -name "libnvidia-${base}.so.*" 2>/dev/null | head -1)
-  [ -n "${f}" ] || continue
-  ln -sf "${f}" /usr/lib64/"$(basename "${f}")" && n=$((n+1))
-done
-[ "${n}" -eq 0 ] && exit 0
-ldconfig
-echo "[custom-init] linked ${n} nvidia GL core libs into /usr/lib64 + ran ldconfig"
-EOF
-
-RUN chmod 0755 /custom-cont-init.d/06-nvidia-gbm-link.sh /custom-cont-init.d/07-nvidia-glcore-links.sh && \
-	bash -n /custom-cont-init.d/06-nvidia-gbm-link.sh && \
-	bash -n /custom-cont-init.d/07-nvidia-glcore-links.sh
 
 # Baked because this stage is NVIDIA-only. MOZ_DISABLE_RDD_SANDBOX weakens the sandbox
 # around Firefox's media decoder -- required for VAAPI there, and a real trade-off.
@@ -855,22 +734,37 @@ RUN chmod +x /etc/s6-overlay/s6-rc.d/svc-coder-agent/run && \
 	bash -n /etc/s6-overlay/s6-rc.d/svc-coder-agent/run && \
 	touch /etc/s6-overlay/s6-rc.d/user/contents.d/svc-coder-agent
 
-# The base bakes SELKIES_ENCODER=x264enc,jpeg, whose first entry is the HARDWARE path --
-# wrong for a GPU-less image, so the safe value is the default here rather than something
-# the deployment must remember. SELKIES_USE_CPU must be "true|locked": a bare "locked"
-# parses to the exact opposite. docs/troubleshooting.md#the-encoder-model-read-this-first
-ENV SELKIES_ENCODER=x264enc-striped,jpeg
+# The base offers every codec, each GPU-first; a GPU-less image wants software H.264 with
+# JPEG as the fallback. An unknown name drops the stream to JPEG. SELKIES_USE_CPU must be
+# "true|locked": a bare "locked" parses to the exact opposite.
+# docs/troubleshooting.md#the-encoder-model-read-this-first
+ENV SELKIES_ENCODER=h264enc,jpeg
 ENV SELKIES_USE_CPU=true|locked
 
-# A privileged container gets the host's /dev, so /dev/dri leaks in on a GPU node and
-# selkies auto-selects it with no driver behind it -- a flat #181818 desktop while
-# everything reports success. The two env families below have OPPOSITE polarity: one
-# must be deleted, the other must be present and "false".
+# A privileged container gets the host's GPU device nodes with no driver behind them, and
+# selkies and kwin both probe them: an X11 session or a flat #181818 desktop while
+# everything reports success. Only nodes on the container's own /dev tmpfs are removed,
+# never a bind mount of the host's. The two env families below have OPPOSITE polarity:
+# one must be deleted, the other must be present and "false".
 # docs/troubleshooting.md#blank-flat-colour-desktop-the-compositors-gpu-probe
 RUN mkdir -p /custom-cont-init.d
 RUN cat > /custom-cont-init.d/04-no-gpu.sh <<'EOF'
 #!/bin/bash
 CENV=/run/s6/container_environment
+
+if [ "$(id -u)" = "0" ] && [ "$(findmnt -no FSTYPE /dev 2>/dev/null)" = "tmpfs" ]; then
+  dev=$(stat -c %d /dev)
+  n=0
+  for node in /dev/dri/* /dev/nvidia* /dev/nvidia-caps/*; do
+    [ -c "${node}" ] || continue
+    if [ "$(stat -c %d "${node}")" = "${dev}" ] && rm -f "${node}"; then
+      n=$((n+1))
+    else
+      echo "[custom-init] WARNING: GPU-less variant: ${node} is not on this container's /dev; left in place" >&2
+    fi
+  done
+  [ "${n}" -gt 0 ] && echo "[custom-init] GPU-less variant: removed ${n} GPU device node(s) this container inherited"
+fi
 
 # Set-ness guards downstream: these must be DELETED, not emptied.
 for v in DRI_NODE DRINODE SELKIES_RENDER_DRI; do
@@ -930,45 +824,29 @@ RUN chmod 0755 /usr/local/bin/code && \
 		! grep -q '^Exec=/usr/share/code/code' "$f" || exit 1; \
 	done
 
-# Coder authenticates every request at its proxy, so the base's HTTP basic auth is a
-# second login for nothing, and the sed that enables it uncomments blindly. PASSWORD and
-# CUSTOM_USER are inert here. docs/image-design.md#no-http-basic-auth
-RUN NGINX_INIT=/etc/s6-overlay/s6-rc.d/init-nginx/run && \
-	grep -q 'if \[ -n "\${PASSWORD}" \]; then' "$NGINX_INIT" && \
-	grep -q 'CUSER="\${CUSTOM_USER:-abc}"' "$NGINX_INIT" && \
+# Coder authenticates every request at its proxy, so a PASSWORD would only add a second
+# login. docs/image-design.md#no-http-basic-auth
+RUN SELKIES_RUN=/etc/s6-overlay/s6-rc.d/svc-selkies/run && \
+	grep -qF 'AUTH="--enable-basic-auth=true"' "$SELKIES_RUN" && \
+	grep -qx '    ${AUTH} \\' "$SELKIES_RUN" && \
 	sed -i \
-		-e '/if \[ -n "\${PASSWORD}" \]; then/,/^fi$/d' \
-		-e '/CUSER="\${CUSTOM_USER:-abc}"/d' \
-		"$NGINX_INIT" && \
-	! grep -q 'PASSWORD\|CUSTOM_USER\|htpasswd' "$NGINX_INIT" && \
-	bash -n "$NGINX_INIT" && \
-	[ "$(grep -c auth_basic /defaults/default.conf)" = "4" ] && \
-	sed -i '/auth_basic/d' /defaults/default.conf && \
-	! grep -q auth_basic /defaults/default.conf
+		-e '/^AUTH=""$/d' \
+		-e '/^if \[ -n "\${PASSWORD}" \]; then$/,/^fi$/d' \
+		-e '/^    \${AUTH} \\$/d' \
+		"$SELKIES_RUN" && \
+	! grep -q 'AUTH\|PASSWORD' "$SELKIES_RUN" && \
+	bash -n "$SELKIES_RUN"
 
-# The base self-signs into /config/ssl, inside the user's mount, where a volume carried
-# over from another uid leaves nginx unable to read the key -- and nginx failing takes the
-# desktop with it. Regenerated in /run each start. docs/image-design.md#tls-material-lives-in-run
-RUN NGINX_INIT=/etc/s6-overlay/s6-rc.d/init-nginx/run && \
-	grep -q 'if \[ ! -f "/config/ssl/cert.pem" \]; then' "$NGINX_INIT" && \
-	[ "$(grep -c /config/ssl "$NGINX_INIT")" = "6" ] && \
-	[ "$(grep -c /config/ssl /defaults/default.conf)" = "2" ] && \
-	sed -i 's|/config/ssl|/run/ssl|g' "$NGINX_INIT" /defaults/default.conf && \
-	! grep -q /config/ssl "$NGINX_INIT" /defaults/default.conf && \
-	bash -n "$NGINX_INIT"
-
-# Fedora's stock nginx.conf keeps a default server on :80 that nothing here routes to --
-# the desktop is conf.d/default.conf on 3000/3001. A non-root uid cannot bind it where
-# ip_unprivileged_port_start is 1024. `nginx -t` leaves a root-owned pid file and empty
-# logs behind, which must not reach a layer. docs/image-design.md#the-stock-80-server-block
-RUN [ "$(grep -c '^    server {$' /etc/nginx/nginx.conf)" = "1" ] && \
-	grep -q 'listen       80;' /etc/nginx/nginx.conf && \
-	sed -i '/^    server {$/,/^    }$/d' /etc/nginx/nginx.conf && \
-	! grep -q 'listen       80' /etc/nginx/nginx.conf && \
-	grep -q 'include /etc/nginx/conf.d/\*.conf;' /etc/nginx/nginx.conf && \
-	nginx -t && \
-	rm -f /run/nginx.pid /var/log/nginx/access.log /var/log/nginx/error.log && \
-	[ ! -e /run/nginx.pid ] && [ -z "$(ls -A /var/log/nginx)" ]
+# selkies self-signs into its cert path when that is empty, and the base points it at
+# /config/ssl, where a volume carried over from another uid leaves the key unreadable and
+# selkies exits on it. /run is per start. docs/image-design.md#tls-material-lives-in-run
+RUN SELKIES_RUN=/etc/s6-overlay/s6-rc.d/svc-selkies/run && \
+	grep -qx -- '    --https-cert=/config/ssl/cert.pem \\' "$SELKIES_RUN" && \
+	grep -qx -- '    --https-key=/config/ssl/cert.key' "$SELKIES_RUN" && \
+	[ "$(grep -c /config/ssl "$SELKIES_RUN")" = "2" ] && \
+	sed -i 's|/config/ssl/|/run/ssl/|' "$SELKIES_RUN" && \
+	! grep -q /config/ssl "$SELKIES_RUN" && \
+	bash -n "$SELKIES_RUN"
 
 # Runs the whole session as a non-root uid with no capabilities, for clusters enforcing a
 # restricted pod security policy. Off by default: it makes PUID/PGID inert and relaxes group
@@ -978,23 +856,8 @@ ARG UNPRIVILEGED=false
 # Paths the s6 init scripts write to at runtime. Made group-writable and group-root, so
 # ANY uid works provided the pod runs with gid 0, the usual convention. Extending
 # this list is how you fix a new "Permission denied" from an init script.
-ARG UNPRIVILEGED_PATHS="/etc/nginx /usr/share/selkies /etc/glvnd/egl_vendor.d \
-/etc/vulkan/icd.d /etc/pki/ca-trust/source/anchors /etc/pki/ca-trust/extracted /etc/pki/tls/certs \
-/var/lib/nginx /var/log/nginx /defaults /app /etc/passwd /etc/group"
-
-# A non-root master cannot setuid, so `user` is a warning per start, and the pid file
-# moves out of /run -- the one path here whose permissions the deployment owns, not the
-# image. docs/unprivileged.md#nginx-as-a-non-root-master
-RUN if [ "${UNPRIVILEGED}" = "true" ]; then \
-		grep -q '^user nginx;$' /etc/nginx/nginx.conf && \
-		grep -q '^pid /run/nginx.pid;$' /etc/nginx/nginx.conf && \
-		sed -i \
-			-e '/^user nginx;$/d' \
-			-e 's|^pid /run/nginx.pid;$|pid /var/lib/nginx/nginx.pid;|' \
-			/etc/nginx/nginx.conf && \
-		! grep -q '^user nginx;' /etc/nginx/nginx.conf && \
-		grep -q '^pid /var/lib/nginx/nginx.pid;$' /etc/nginx/nginx.conf; \
-	fi
+ARG UNPRIVILEGED_PATHS="/usr/share/selkies /etc/pki/ca-trust/source/anchors \
+/etc/pki/ca-trust/extracted /etc/pki/tls/certs /etc/passwd"
 
 # s6-applyuidgid calls setgroups() unconditionally, which needs CAP_SETGID. A non-root
 # container never has it EFFECTIVE -- k8s puts capabilities.add in the bounding set only

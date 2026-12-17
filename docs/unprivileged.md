@@ -6,7 +6,7 @@ and it is off by default because it makes `PUID`/`PGID` inert and relaxes group
 permissions on paths the init scripts write.
 
 CI publishes this as its own variant, so you do not have to build it yourself:
-`dailytop:coder-unpriv` (moving) and `dailytop:coder-unpriv-ls310-<version>` (immutable —
+`dailytop:coder-unpriv` (moving) and `dailytop:coder-unpriv-ls314-<version>` (immutable —
 use this one). See [releasing.md](releasing.md).
 
 FIPS is a separate problem — see [FIPS](#fips) at the bottom.
@@ -37,9 +37,6 @@ containers:
       # none of which can work unprivileged. Upstream LinuxServer variable.
       - name: LSIO_NON_ROOT_USER
         value: "true"
-      # REQUIRED. See pulseaudio below -- without it the whole desktop hangs.
-      - name: PULSE_RUNTIME_PATH
-        value: "/run/pulse"
       # Gamepad mknod needs CAP_MKNOD; this skips the attempt.
       - name: NO_GAMEPAD
         value: "1"
@@ -97,21 +94,24 @@ anyway.
 
 ## What the image changes
 
-`UNPRIVILEGED=true` does four things, all reversible by leaving it `false`:
+`UNPRIVILEGED=true` changes the following, all reversible by leaving it `false`:
 
 | Change | Why |
 |---|---|
 | `chmod 0755 /usr/sbin/lsiown /docker-mods` | Ship 0744, so non-root cannot execute them; `init-adduser` exits 126 and halts every dependent service |
-| `chmod 0755` on any `s6-rc.d/*/run` that is not world-executable | Same failure one layer down — `init-mods-package-install` ships 0744 and halts the chain. Done with a `find` so a new offender upstream is covered; the `up` files stay 0644 because s6-rc interprets rather than execs them |
-| `chgrp -R 0` + `chmod -R g=u` on `UNPRIVILEGED_PATHS` | The init scripts write into `/etc/nginx`, `/usr/share/selkies` and friends at runtime |
+| `chmod 0755` on any `s6-rc.d/*/run` that is not world-executable | Same failure one layer down; `init-mods-package-install` ships 0744 and halts the chain. Done with a `find` so a new offender upstream is covered; the `up` files stay 0644 because s6-rc interprets rather than execs them |
+| `chgrp -R 0` + `chmod -R g=u` on `UNPRIVILEGED_PATHS` | The init scripts write into `/usr/share/selkies`, the CA trust store and `/etc/passwd` at runtime |
 | `chmod u+w` on `extracted/pem/directory-hash` before the above | Lets the CA hook's `update-ca-trust extract` finish; see [update-ca-trust as a non-root uid](#update-ca-trust-as-a-non-root-uid) |
 | `s6-setuidgid` shim | See above |
 | `05-unpriv-passwd.sh` hook | An arbitrary uid has no `passwd` entry, and `getpwuid()` failures surface obscurely in plasmashell, dbus and ssh |
-| sink setup replaced by `selkies-audio-setup` (no pidfile wait) | Applied unconditionally and grep-guarded; see [pulseaudio](#pulseaudio) |
-| Chromium conf + a `code` wrapper | Applied unconditionally, and runtime-adaptive so a privileged container keeps its sandbox; see [Chromium and VS Code](#chromium-and-vs-code) |
-| nginx self-signs into `/run/ssl`, not `/config/ssl` | Applied unconditionally. A key left in the workspace volume by another uid is unreadable to this one, and nginx exits rather than start without it; see [image-design.md](image-design.md#tls-material-lives-in-run) |
-| `user nginx;` dropped and the pid file moved to `/var/lib/nginx` | Neither works or matters without a root master; see [nginx as a non-root master](#nginx-as-a-non-root-master) |
-| Fedora's stock `server { listen 80; }` removed from `nginx.conf` | Applied unconditionally. Nothing routes to it, and binding it needs `CAP_NET_BIND_SERVICE` on any runtime that leaves `net.ipv4.ip_unprivileged_port_start` at 1024 — CRI-O does; see [image-design.md](image-design.md#the-stock-80-server-block) |
+
+The `coder` stage also makes three changes for every build, which an unprivileged deployment depends on:
+
+| Change | Why |
+|---|---|
+| Chromium conf + a `code` wrapper | Runtime-adaptive, so a privileged container keeps its sandbox; see [Chromium and VS Code](#chromium-and-vs-code) |
+| selkies self-signs into `/run/ssl`, not `/config/ssl` | A key left in the workspace volume by another uid is unreadable to this one, and selkies exits rather than serve without it; see [image-design.md](image-design.md#tls-material-lives-in-run) |
+| No HTTP basic auth | See [image-design.md](image-design.md#no-http-basic-auth) |
 
 `UNPRIVILEGED_PATHS` is a build arg. **Extending it is the fix for any new "Permission
 denied" from an init script** — that is the intended maintenance path, not patching the
@@ -169,70 +169,13 @@ p11-kit: couldn't set directory permissions: /etc/pki/ca-trust/extracted/pem/dir
 p11-kit is restoring `0555` after writing, which again needs the owner.
 The directory stays group-writable, so the next start rewrites it the same way.
 
-## pulseaudio
+## Audio
 
-The symptom points nowhere near the cause: the pod runs, nginx serves HTTP 200 on
-`:3000`, every service reports `up`, and the session comes up **with no audio** while
-`svc-pulseaudio` restart-loops in the log.
+selkies runs pipewire, wireplumber and pipewire-pulse for the session under its runtime directory, `$HOME/.XDG`, and exports `PULSE_SERVER` to point at them.
+Nothing is needed from the deployment.
+`PULSE_RUNTIME_PATH`, required by earlier releases, is ignored: `PULSE_SERVER` takes precedence.
 
-The base bakes `PULSE_RUNTIME_PATH=/defaults`. pulseaudio calls
-`pa_make_secure_dir()` on it, which does `mkdir` then `chown` — and the `chown` needs
-`CAP_CHOWN`, so unprivileged it dies with:
-
-```
-E: [pulseaudio] core-util.c: Failed to create secure directory (/defaults): Operation not permitted
-```
-
-Group-writable permissions do **not** help: `pa_make_secure_dir` requires the directory to
-be *owned* by the running uid, which no build-time `chown` can arrange for an arbitrary
-uid. The fix is to point it at a directory the container creates itself — anything under
-the `/run` emptyDir is then owned by whoever created it. Hence
-`PULSE_RUNTIME_PATH=/run/pulse`.
-
-That alone hangs the desktop a second way, because upstream's `svc-selkies` busy-waits on
-pulseaudio's pidfile at a **hardcoded** `/defaults/pid`:
-
-```bash
-until [ -f /defaults/pid ]; do sleep .5; done
-```
-
-With pulseaudio's runtime dir moved, that loop never exits, `svc-selkies` never reaches
-its `exec`, no Wayland socket is created, and `svc-de` waits forever — all while every
-service reports `up`.
-
-The image no longer patches that loop; it **replaces the whole sink-setup block** with
-`/usr/local/bin/selkies-audio-setup`, which waits on `pactl info` succeeding rather than
-on any pidfile, and bounds the wait at 60s. That removes the hardcoded path as a concern
-entirely — `pactl` resolves the socket from `PULSE_RUNTIME_PATH` itself — and fixes a
-second, unrelated bug in the same block. See
-[troubleshooting.md](troubleshooting.md#no-audio-the-output-sink-was-never-created).
-
-The tell is `svc-pulseaudio` cycling `down (exitcode 1)` with
-`Failed to create secure directory (/defaults)` in the log. On a base whose `svc-selkies`
-wait is still unbounded, it is instead `svc-selkies` showing `up` while its process is
-still `bash ./run svc-selkies` with no children.
-
-The `Failed to connect to system bus` line that accompanies it is unrelated noise — there
-is no system dbus in the container, and pulseaudio logs it whether or not it starts.
-
-### When pulseaudio does not start
-
-The handshake above is a hard dependency in the base: `svc-selkies` waits for the pidfile
-in an unbounded loop *before* it execs selkies, so a pulseaudio that never starts costs
-you the entire desktop, not the audio. The failure has no signature — the base sends
-pulseaudio's stdout and stderr to `/dev/null`, so nothing is logged, nginx comes up and
-serves the dashboard, and the only symptom is the client reconnecting every few seconds
-against `127.0.0.1:8082` with `connection refused` in the nginx error log, because selkies
-never got as far as opening it.
-
-This stage changes both halves: pulseaudio keeps its stderr (`--log-level=0`, so errors
-only), and the wait is bounded at 60 seconds, after which `svc-selkies` logs and starts
-selkies anyway. A desktop without audio beats no desktop.
-
-The usual cause is `PULSE_RUNTIME_PATH` being left unset, which sends pulseaudio to the
-baked `/defaults`. That directory belongs to root, and pulseaudio refuses a runtime
-directory it does not own — which is why the deployment must set `/run/pulse`, a path
-pulseaudio creates itself with the ownership it wants.
+The session's `output` sink, which selkies records, is created when the first client connects.
 
 ## Known limitations
 
@@ -255,30 +198,7 @@ rather than as failures:
   `**** Permissions could not be set … we will not provide support for it ****` line is
   upstream telling you it could not chown a path it does not need to own. The build-time
   group permissions are what make the paths usable.
-
-## nginx as a non-root master
-
-Two things in Fedora's `nginx.conf` assume a root master, and `UNPRIVILEGED=true` adjusts
-both:
-
-- **`user nginx;` is dropped.** Setting the worker user needs `CAP_SETUID`, which this
-  container never has, so nginx logs `the "user" directive makes sense only if the master
-  process runs with super-user privileges, ignored` on every start. It is ignored — the
-  workers run as the container's uid either way — so the directive is log noise and is
-  removed.
-- **The pid file moves to `/var/lib/nginx/nginx.pid`.** `/run` is the one path in this
-  image whose permissions the *deployment* owns rather than the image: it has to be an
-  `emptyDir`, and how it arrives (mode, ownership, whether it masks the image's own
-  `/run`) is not something the image can assert. `/var/lib/nginx` is nginx's own state
-  directory, is in `UNPRIVILEGED_PATHS`, and can never be replaced by a mount.
-
-A related trap for anyone editing the Dockerfile: **`nginx -t` is not read-only.** A
-config test creates `/run/nginx.pid` and empty `access.log`/`error.log`, all root-owned,
-and in a `RUN` step those land in the image layer. A root-owned `/run/nginx.pid` baked
-into an image is invisible wherever `/run` is masked by an `emptyDir` and fatal wherever
-it is not — nginx cannot open an existing root-owned file for writing, exits, and s6
-restarts it forever. Anything that runs `nginx -t` at build time must delete what it
-leaves behind.
+  The same goes for the `chown: changing ownership of '/config/.local/...'` lines from `init-selkies-config`, which re-owns `~/.local` after installing proot-apps.
 
 ## Chromium and VS Code
 
