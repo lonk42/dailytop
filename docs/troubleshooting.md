@@ -15,6 +15,7 @@ Logs live **only** in the container's stdout — `docker logs <container>` or
 - [`svc-docker` restart loop stacks tmpfs on `/tmp`](#svc-docker-restart-loop-stacks-tmpfs-on-tmp)
 - ["Waiting for stream" — the VAAPI fd leak](#waiting-for-stream--the-vaapi-fd-leak)
 - [Never restart selkies to fix the desktop](#never-restart-selkies-to-fix-the-desktop)
+- [The window behind shows through](#the-window-behind-shows-through)
 - [The nested dockerd takes the container's network down](#the-nested-dockerd-takes-the-containers-network-down)
 - [Stuck modifier key](#stuck-modifier-key)
 - [The X display number changes between base versions](#the-x-display-number-changes-between-base-versions)
@@ -434,6 +435,29 @@ When the desktop exits on its own, selkies starts it again and keeps streaming; 
 
 ---
 
+## The window behind shows through
+
+A window shows the one behind it, or a panel disappears.
+Only the lines that change are drawn over the wrong picture, and it lasts until the window's next full redraw.
+A terminal running a text UI shows it most; moving the mouse can hide it.
+
+kwin runs nested inside selkies and hands it each frame as a GPU buffer.
+kwin calls `glFlush()` first, which submits the drawing without waiting for it, and nothing tells selkies when the GPU is done: selkies offers no explicit sync protocol, and NVIDIA's driver has no implicit sync.
+When selkies reads the buffer early, that part of the screen goes into the stream without the window that was being drawn.
+
+To tell it from a decoder or network fault, take a screenshot inside the desktop with `spectacle` while the stream is wrong.
+kwin draws the screenshot separately, so a correct screenshot with a wrong stream is this fault.
+
+The image preloads `/usr/local/lib/kwin-finish.so` into kwin, which replaces that `glFlush()` with `glFinish()`.
+Measured on an RTX 3070 with a terminal redrawing over a red window, switching only this on and off:
+
+| | Frames | Showing the window behind |
+|---|:---:|:---:|
+| `glFlush()` | 187 | 175 |
+| `glFinish()` | 219 | 1 |
+
+The library takes itself out of `LD_PRELOAD` as it loads, so programs kwin starts do not inherit it.
+
 ## The nested dockerd takes the container's network down
 
 Networking works for the first few seconds after start, then stops — around the time
@@ -532,12 +556,13 @@ Wayland clients use `WAYLAND_DISPLAY=wayland-0` (kwin); pixelflux is `wayland-1`
 
 ## Upstream patches carried here, and when to delete them
 
-The `Dockerfile` carries one workaround for an upstream bug.
+The `Dockerfile` carries two workarounds for upstream bugs.
 Every other patch changes behaviour on purpose (the lock screen, clipit, kontinue) or adapts the image to a deployment (`coder`, unprivileged, NVIDIA on `k8s`).
 
 | # | Patch | Stage | Delete when |
 |---|-------|-------|-------------|
 | 1 | `/clipit-startup.sh` starts `xembedsniproxy` once Xwayland and the tray watcher exist | `base` | the base's own `xembedsniproxy &` in `start_session()` survives |
+| 2 | kwin runs with `kwin-finish.so` preloaded | `base` | selkies waits for a client's buffer, or kwin's nested backend waits for the GPU |
 
 ### 1. `xembedsniproxy`
 
@@ -552,6 +577,17 @@ p=$(pgrep -x xembedsniproxy); ps -o args= -p $(ps -o ppid= -p "$p")
 # bash /clipit-startup.sh   -> upstream's launch died; keep the patch
 # bash -c start_session ... -> upstream's launch survived; the patch can go
 ```
+
+### 2. `kwin-finish.so`
+
+See [The window behind shows through](#the-window-behind-shows-through).
+Two changes upstream would make it unnecessary:
+
+- selkies offers `linux-drm-syncobj-v1` and kwin's nested backend uses it.
+- `WaylandEglLayer::endFrame()` in kwin's `src/backends/wayland/wayland_egl_backend.cpp` waits for the GPU rather than calling `glFlush()`.
+
+Check a new base by removing the `LD_PRELOAD` from the `kwin_wayland` line in `/defaults/startwm_wayland.sh` and repeating the measurement above.
+The fault is intermittent, so one clean run proves nothing.
 
 ### Bumping the base pin
 

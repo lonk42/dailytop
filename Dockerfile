@@ -324,6 +324,35 @@ RUN if [ "${INSTALL_KONTINUE}" = "true" ]; then \
 		rm -f /kontinue-startup.sh; \
 	fi
 
+# Nested kwin hands selkies a buffer the GPU is still drawing, and the stream then shows the
+# window behind. Wait for the GPU instead. docs/troubleshooting.md#the-window-behind-shows-through
+RUN cat > /tmp/kwin-finish.c <<'EOF'
+#include <stdlib.h>
+#include <string.h>
+#define SELF "/usr/local/lib/kwin-finish.so"
+extern void (*epoxy_glFinish)(void);
+static void finish(void) { epoxy_glFinish(); }
+/* libepoxy calls GL through one pointer per function; this one takes the place of its own. */
+void (*epoxy_glFlush)(void) = finish;
+/* Drop out of LD_PRELOAD, so nothing kwin starts inherits this. */
+__attribute__((constructor)) static void leave_env(void) {
+  const char *v = getenv("LD_PRELOAD");
+  size_t n = strlen(SELF);
+  if (!v || strncmp(v, SELF, n)) return;
+  if (v[n] == ':') setenv("LD_PRELOAD", v + n + 1, 1);
+  else if (!v[n]) unsetenv("LD_PRELOAD");
+}
+EOF
+RUN gcc -shared -fPIC -O2 -Wall -Werror -o /usr/local/lib/kwin-finish.so /tmp/kwin-finish.c -l:libepoxy.so.0 && \
+	rm -f /tmp/kwin-finish.c && \
+	LD_DEBUG=bindings LD_PRELOAD=/usr/local/lib/kwin-finish.so:/usr/lib64/libkwin.so.6 /usr/bin/true 2>&1 | \
+		grep 'libkwin.*to /usr/local/lib/kwin-finish.so.*epoxy_glFlush' > /dev/null && \
+	[ "$(grep -c '^  WAYLAND_DISPLAY=wayland-1 kwin_wayland --no-lockscreen --xwayland &$' /defaults/startwm_wayland.sh)" = "1" ] && \
+	sed -i 's|^  WAYLAND_DISPLAY=wayland-1 kwin_wayland |  WAYLAND_DISPLAY=wayland-1 LD_PRELOAD="/usr/local/lib/kwin-finish.so${LD_PRELOAD:+:${LD_PRELOAD}}" kwin_wayland |' \
+		/defaults/startwm_wayland.sh && \
+	[ "$(grep -c 'LD_PRELOAD="/usr/local/lib/kwin-finish.so.*kwin_wayland --no-lockscreen --xwayland &$' /defaults/startwm_wayland.sh)" = "1" ] && \
+	bash -n /defaults/startwm_wayland.sh
+
 
 # =============================================================================
 #  desktop -- lock screen, flatpak machinery, flatpak apps

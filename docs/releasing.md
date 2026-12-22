@@ -5,7 +5,7 @@ Each one carries the image references and digests, the install commands for that
 
 To release:
 
-1. Set `version` in [`charts/dailytop/Chart.yaml`](../charts/dailytop/Chart.yaml) to the new version, and `appVersion` to `<lsNNN>-<version>` for the base pin, e.g. `ls315-3.1.1`.
+1. Set `version` in [`charts/dailytop/Chart.yaml`](../charts/dailytop/Chart.yaml) to the new version, and `appVersion` to `<lsNNN>-<version>` for the base pin, e.g. `ls315-3.1.2`.
 2. Commit, then tag that commit with the version. Tags carry **no `v` prefix**: `2.1.0`, not `v2.1.0`.
 3. Push the tag.
 
