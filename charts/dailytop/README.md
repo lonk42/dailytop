@@ -29,7 +29,7 @@ defaults to the images that same tag built. Set `image.tag` to pin something els
 
 | `image.variant` | For |
 |---|---|
-| `k8s` | a GPU node — VAAPI/NVDEC, the glvnd EGL-on-X11 configs, flatpaks |
+| `k8s` | a GPU node — VAAPI/NVDEC, flatpaks |
 | `coder` | no GPU, no flatpaks, software rendering |
 | `coder-unpriv` | the same, running as a non-root uid — set `unprivileged.enabled` |
 
@@ -44,13 +44,8 @@ flatpak:
   enabled: true
 ```
 
-That sets `runtimeClassName: nvidia`, requests one `nvidia.com/gpu`, adds the NVIDIA env
-(`SELKIES_ENCODER` stays `h264enc,jpeg`, which encodes on the GPU), and mounts the two
-driver-locked `libnvidia-egl-*` platform libraries from the node.
-
-`gpu.eglPlatformLibs.hostPath` defaults to `/usr/lib/x86_64-linux-gnu`, the Debian and
-Ubuntu layout. On a Fedora or RHEL node set it to `/usr/lib64`. The mount is `type: File`,
-so a wrong path fails the pod rather than silently degrading it.
+That sets `runtimeClassName: nvidia`, requests one `nvidia.com/gpu`, and adds the NVIDIA env
+(`SELKIES_ENCODER` stays `h264enc,jpeg`, which encodes on the GPU).
 
 `flatpak.enabled` gives the container an unmasked `/proc` and an unconfined seccomp
 profile, which bwrap needs. `procMount: Unmasked` requires the ProcMountType feature gate;
@@ -174,9 +169,6 @@ replace it and hide every hook baked into the image.
 | `gpu.count` | `1` | |
 | `gpu.driverCapabilities` | `all` | |
 | `gpu.driNode` | `/dev/dri/renderD128` | |
-| `gpu.eglPlatformLibs.enabled` | `true` | |
-| `gpu.eglPlatformLibs.hostPath` | `/usr/lib/x86_64-linux-gnu` | Node path; `/usr/lib64` on Fedora/RHEL |
-| `gpu.eglPlatformLibs.containerPath` | `/usr/lib64` | |
 | `unprivileged.enabled` | `false` | Needs an image built with `UNPRIVILEGED=true` |
 | `unprivileged.runAsUser` | `9999` | `null` lets the platform assign one |
 | `unprivileged.username` | `""` | Name for that uid's `/etc/passwd` entry; empty keeps `abc-unpriv` |

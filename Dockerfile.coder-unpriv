@@ -2,7 +2,7 @@
 
 #  1. Base image pin - Pinned, not rolling: the seds below match this exact base's scripts.
 # docs/image-design.md#the-base-pin
-ARG WEBTOP_BASE_IMAGE=lscr.io/linuxserver/webtop:fedora-kde-0d97c886-ls314
+ARG WEBTOP_BASE_IMAGE=lscr.io/linuxserver/webtop:fedora-kde-93ed24d8-ls315
 FROM ${WEBTOP_BASE_IMAGE}
 
 #  2. Packages - VS Code needs Microsoft's repo; everything else comes from Fedora's.

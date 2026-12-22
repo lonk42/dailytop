@@ -110,13 +110,6 @@ spec:
               subPath: {{ $name }}
               readOnly: true
             {{- end }}
-            {{- if and .Values.gpu.enabled .Values.gpu.eglPlatformLibs.enabled }}
-            {{- range $lib := list "libnvidia-egl-xcb.so.1" "libnvidia-egl-xlib.so.1" }}
-            - name: {{ $lib | replace "." "-" | replace "_" "-" }}
-              mountPath: {{ $.Values.gpu.eglPlatformLibs.containerPath }}/{{ $lib }}
-              readOnly: true
-            {{- end }}
-            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -150,14 +143,6 @@ spec:
           configMap:
             name: {{ include "dailytop.initScriptsName" . }}
             defaultMode: 0755
-        {{- end }}
-        {{- if and .Values.gpu.enabled .Values.gpu.eglPlatformLibs.enabled }}
-        {{- range $lib := list "libnvidia-egl-xcb.so.1" "libnvidia-egl-xlib.so.1" }}
-        - name: {{ $lib | replace "." "-" | replace "_" "-" }}
-          hostPath:
-            path: {{ $.Values.gpu.eglPlatformLibs.hostPath }}/{{ $lib }}
-            type: File
-        {{- end }}
         {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}

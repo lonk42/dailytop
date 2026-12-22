@@ -89,18 +89,6 @@ gpu:
   driverCapabilities: all
   driNode: /dev/dri/renderD128
 
-  # NVIDIA's EGL-on-X11 platform libraries. They are driver-version-locked and the GPU
-  # operator does not inject them; the image bakes the glvnd configs that name them, so
-  # without these mounts Firefox falls back to software WebRender and loses hardware
-  # video decode. docs/image-design.md#firefox-egl-on-x11-then-vaapi
-  eglPlatformLibs:
-    enabled: true
-    # Node path holding libnvidia-egl-xcb.so.1 and libnvidia-egl-xlib.so.1. This is the
-    # Debian/Ubuntu layout; on a Fedora/RHEL node it is /usr/lib64.
-    hostPath: /usr/lib/x86_64-linux-gnu
-    # Where they land in the container, which is Fedora.
-    containerPath: /usr/lib64
-
 # For an image built with `--build-arg UNPRIVILEGED=true`. Runs the session as a
 # non-root uid with no capabilities under `restricted` PodSecurity. The /run emptyDir
 # this switches on is not optional -- without it s6-overlay's preinit exits before any

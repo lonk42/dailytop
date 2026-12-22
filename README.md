@@ -23,10 +23,7 @@ dailytop is a much fatter base including support for a larger variety of desktop
 - **An unprivileged variant** that runs as an arbitrary non-root uid with no
   capabilities under Kubernetes' `restricted` PodSecurity, with no policy exception.
   [Detail](docs/unprivileged.md)
-- **GPU acceleration for Wayland**, and hardware video decode in Firefox. The EGL-on-X11
-  platform libraries that decode depends on are driver-locked and injected by neither the
-  GPU operator nor `nvidia-container-toolkit`, so the deployment mounts them and a startup
-  hook configures glvnd for whichever ones it finds.
+- **GPU acceleration for Wayland**, and hardware video decode in Firefox, H.264 and HEVC included.
   [Detail](docs/image-design.md#firefox-egl-on-x11-then-vaapi)
 - **Flatpak support**, with Flathub configured, apps where the KDE menu can find them,
   and bwrap functioning under the NVIDIA container runtime.
@@ -112,9 +109,7 @@ helm install desktop oci://ghcr.io/lonk42/charts/dailytop --version <version> \
 ```
 
 Add `--set gpu.enabled=true --set flatpak.enabled=true` on an NVIDIA node. That requests
-a GPU, sets `runtimeClassName: nvidia` and mounts the driver-locked `libnvidia-egl-*`
-libraries from `/usr/lib/x86_64-linux-gnu` — the Debian and Ubuntu layout, so set
-`gpu.eglPlatformLibs.hostPath=/usr/lib64` for a Fedora or RHEL node.
+a GPU and sets `runtimeClassName: nvidia`.
 
 The chart's image tag is composed from `image.variant` and its own appVersion, so a chart
 pulled at `--version <version>` runs the images that same git tag built. Every value is in
@@ -129,7 +124,7 @@ $EDITOR examples/coder-template/main.tf   # locals: namespace, image, ca_cert_se
 cd examples/coder-template && coder templates push dailytop
 ```
 
-Set `local.image` to `ghcr.io/lonk42/dailytop:coder-unpriv-ls314-<version>` and
+Set `local.image` to `ghcr.io/lonk42/dailytop:coder-unpriv-ls315-<version>` and
 `local.unprivileged = true` on a cluster that forbids root containers. Behind an internal
 CA, `local.ca_cert_secret` is required — without it the agent's first curl fails `x509`
 and the workspace never reports healthy, with the desktop up the whole time.
@@ -138,7 +133,7 @@ and the workspace never reports healthy, with the desktop up the whole time.
 
 ### NVIDIA
 
-Uncomment the three blocks marked **NVIDIA** in
+Uncomment the two blocks marked **NVIDIA** in
 [`docker-compose.yaml`](docker-compose.yaml). The file runs software-rendered by default.
 
 Exposing the device nodes is not enough — only the NVIDIA container runtime injects the
@@ -146,13 +141,8 @@ userspace driver, and without it you get software rendering and no NVENC with no
 error.
 [Detail](docs/troubleshooting.md#nvidia-exposing-devices-is-not-injecting-the-driver)
 
-The third block covers hardware **video** decode, which is separate from rendering and
-fails separately: it mounts the two EGL-on-X11 platform libraries the container runtime
-does not inject, and sets `MOZ_DISABLE_RDD_SANDBOX=1` so Firefox's decoder process can
-open `/dev/dri` at all. Set `NVIDIA_EGL_LIB_DIR` in `.env` if the host keeps them
-somewhere other than `/usr/lib`. Mount the soname, never the versioned filename — the
-version moves with the driver, and docker answers a missing bind source by creating a
-directory, so an update turns decode off silently. The symptom is a desktop that is
+Hardware **video** decode is separate from rendering and fails separately: `MOZ_DISABLE_RDD_SANDBOX=1` lets Firefox's decoder process open `/dev/dri` at all.
+The symptom is a desktop that is
 smooth until a video plays and then caps around 20fps.
 [Detail](docs/troubleshooting.md#video-caps-the-stream-around-20fps-but-the-desktop-is-smooth)
 

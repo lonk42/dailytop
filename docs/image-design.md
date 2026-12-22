@@ -51,7 +51,7 @@ s6-rc-db -c <db> all-dependencies init-custom-files | grep -x init-selkies-confi
 | `04-no-gpu.sh` | coder | [Neutralise the GPU autodetect](#neutralising-the-gpu-autodetect) |
 | `05-unpriv-passwd.sh` | coder, `UNPRIVILEGED=true` only | [A passwd entry for an arbitrary uid](unprivileged.md#what-the-image-changes) |
 | `06-nvidia-gbm-link.sh` | desktop | [The GBM backend, in Fedora's libdir](#nvidia-libraries-land-in-the-wrong-libdir) |
-| `08-nvidia-egl-x11.sh` | desktop | [glvnd configs for the mounted EGL-on-X11 libraries](#firefox-egl-on-x11-then-vaapi) |
+| `07-config-owner.sh` | base | [Hand the seeded dotfiles in a fresh `/config` to `PUID`](#ownership-of-a-fresh-config-volume) |
 | `09-firefox-vaapi.sh` | desktop | [Firefox hardware decode prefs](#firefox-egl-on-x11-then-vaapi) |
 
 ## base
@@ -62,10 +62,10 @@ s6-rc-db -c <db> all-dependencies init-custom-files | grep -x init-selkies-confi
 `:fedora-kde` tag, which drifts and silently relocates the session scripts the seds
 patch.
 
-Bumping the pin does **not** pick up upstream selkies fixes — LinuxServer builds selkies
-from their own `lsio` vendor branch, which has diverged from upstream main. See
-[selkies-layer-analysis.md](selkies-layer-analysis.md) and [bumping the base
-pin](troubleshooting.md#bumping-the-base-pin).
+The base installs a tagged selkies release, so bumping the pin is how a selkies fix arrives.
+`package_versions.txt` in docker-webtop does not list selkies; `SELKIES_RELEASE` in docker-baseimage-selkies' Dockerfile does.
+A daily workflow opens an issue when a newer base is published.
+See [bumping the base pin](troubleshooting.md#bumping-the-base-pin).
 
 ### Extra CA trust
 
@@ -76,6 +76,11 @@ rebuild, and a published image discloses nobody's infrastructure.
 
 The hook is numbered `00-` because everything that touches the network is downstream of
 it — notably `svc-coder-agent`, whose first act is curling the Coder access URL.
+
+### Ownership of a fresh /config volume
+
+An empty named volume is seeded from the image's `/config`, whose dotfiles belong to the uid `abc` was built with.
+`PUID` then moves `abc` to another uid and leaves them behind, so `07-config-owner.sh` hands them over.
 
 ### Terraform and k9s use curl, not wget
 
@@ -93,6 +98,14 @@ The same step fetches `oc` and `argocd`. Two details there:
 - **`oc` uses a different architecture spelling.** `TARGETARCH` is `amd64`/`arm64` and
   the mirror's path component is `x86_64`/`arm64`, so `amd64` is remapped and everything
   else passes through.
+
+### H.264 and HEVC decoding
+
+Fedora's `libavcodec-free` leaves out the H.264 and HEVC decoders.
+Firefox's VAAPI path goes through libavcodec, so without them it decodes H.264 on the CPU through openh264, whatever the GPU.
+`INSTALL_FREEWORLD_CODECS` installs `libavcodec-freeworld` from RPM Fusion, which the base already enables.
+On an RTX 3070, a 1080p60 H.264 video took 69% of a core without it and 1% with it.
+Set it to `false` where the codec patents are a concern.
 
 ### The cloud CLIs
 
@@ -284,36 +297,23 @@ GPU: nvidia on /dev/dri/renderD128, unusable: Failed to allocate GBM buffer
 
 `06-nvidia-gbm-link.sh` locates `libnvidia-allocator.so.1` at startup and links it as `/usr/lib64/gbm/nvidia-drm_gbm.so`, so the fix tracks whatever driver version the host runs and needs no mount of the driver directory.
 It is in `desktop`, so `full` and `k8s` both carry it.
+selkies finds the backend by itself and hands it to its own session through `GBM_BACKENDS_PATH`.
+Firefox started from outside that session, over sshd or `docker exec`, inherits no such variable and decodes video on the CPU without the link.
 It does nothing when no driver was injected.
 
 The GL and EGL cores need no link: `/usr/lib/x86_64-linux-gnu` is on the loader path, and `libEGL_nvidia`/`libGLX_nvidia` resolve their `libnvidia-*` cores from there.
 
-This is separate from the EGL-on-X11 platform libraries above, which are not injected and need a mount.
-
 ### Firefox: EGL on X11, then VAAPI
 
-Firefox runs under XWayland here — set `MOZ_ENABLE_WAYLAND=0` in your deployment,
-because Firefox's native-Wayland path freezes in an unconditional
-`wp_color_manager_v1` roundtrip against this kwin. Firefox also removed the GLX backend,
-so on X11 it is EGL or software.
+Firefox runs under XWayland here, because the base exports `MOZ_ENABLE_WAYLAND=0`.
+It has no GLX backend, so on X11 it is EGL or software.
+The native-Wayland path used to freeze against this kwin; Firefox 162 on kwin 6.8.4 ran with it, and decoded video on the GPU.
 
-NVIDIA's EGL-on-X11 support lives in two external platform libraries
-(`libnvidia-egl-xcb.so.1`, `libnvidia-egl-xlib.so.1`) that neither the GPU operator nor
-`nvidia-container-toolkit` injects — `nvidia-container-cli list` carries
-`libnvidia-eglcore` and `libEGL_nvidia` but not these. Without them glvnd falls through
-to Mesa, which cannot drive the NVIDIA card (`failed to create dri2 screen`), and Firefox
-lands on software WebRender — which in turn sets gfxVars disabling *all* hardware video
-decode (`Hw codec disabled by gfxVars`).
+NVIDIA's EGL-on-X11 support lives in two external platform libraries, `libnvidia-egl-xcb.so.1` and `libnvidia-egl-xlib.so.1`.
+`nvidia-container-toolkit` does not inject them, and the base's `egl-x11` package provides them with their glvnd configs, so nothing has to be mounted.
+Without them Firefox lands on software WebRender, which disables all hardware video decode (`Hw codec disabled by gfxVars`).
 
-The libraries are driver-version-locked, so they cannot be baked in: mount them from the
-host or node. **Mount the soname, never the versioned file.** The version moves with the
-driver, and a missing bind source is a directory docker creates for you, so a driver
-update turns hardware decode off with no error anywhere.
-
-`08-nvidia-egl-x11.sh` writes the glvnd configs at startup, and only for the platforms
-whose library it actually finds — so the configs cannot outlive the mount, and the day
-the toolkit starts injecting these libraries the mounts can simply be deleted.
-`09-firefox-vaapi.sh` writes the Firefox prefs on the same condition.
+`09-firefox-vaapi.sh` writes the prefs that turn VAAPI on for NVIDIA; without them Firefox decodes on the CPU.
 
 `MOZ_DISABLE_RDD_SANDBOX=1` is required for VAAPI inside Firefox's RDD sandbox. It
 weakens the sandbox around the media decoder process — acceptable for a single-user
@@ -324,9 +324,8 @@ The visible symptom of any of this being absent is a streamed desktop that is sm
 until a video plays and then caps out around 20fps: Firefox cannot paint frames faster,
 so selkies has nothing more to encode.
 
-Fedora's ffmpeg carries no H.264 decoder, so Firefox decodes H.264 in software through openh264 whatever the GPU.
-VP9 and AV1 go through VAAPI, and they are what YouTube serves.
-To check, play a VP9 video and look for `/dev/dri` among the RDD process's file descriptors:
+H.264 and HEVC also need [the RPM Fusion decoders](#h264-and-hevc-decoding).
+To check, play a video and look for `/dev/dri` among the RDD process's file descriptors:
 
 ```bash
 ls -l /proc/$(pgrep -f -- '-contentproc.*rdd')/fd | grep -c /dev/dri   # 0 = software decode

@@ -15,7 +15,7 @@
 
 # Pinned, not rolling: the rolling tag relocates the session scripts these seds patch.
 # docs/image-design.md#the-base-pin
-ARG WEBTOP_BASE_IMAGE=lscr.io/linuxserver/webtop:fedora-kde-0d97c886-ls314
+ARG WEBTOP_BASE_IMAGE=lscr.io/linuxserver/webtop:fedora-kde-93ed24d8-ls315
 
 
 # =============================================================================
@@ -57,18 +57,28 @@ RUN if [ "${INSTALL_VSCODE}" = "true" ]; then \
 			'gpgcheck=1' \
 			'repo_gpgcheck=0' \
 			'gpgkey=https://packages.cloud.google.com/yum/doc/rpm-package-key.gpg' \
+			'excludepkgs=kubectl' \
 			> /etc/yum.repos.d/google-cloud-cli.repo && \
 		dnf install -y google-cloud-cli google-cloud-cli-gke-gcloud-auth-plugin; \
 	fi && \
 	if [ -n "${BASE_PACKAGES}" ]; then dnf install -y ${BASE_PACKAGES}; fi && \
 	dnf clean all
 
+# Fedora's own libavcodec has no H.264 or HEVC decoder, so Firefox would decode both on the
+# CPU even with a GPU. From RPM Fusion, which the base enables.
+# docs/image-design.md#h264-and-hevc-decoding
+ARG INSTALL_FREEWORLD_CODECS=true
+RUN if [ "${INSTALL_FREEWORLD_CODECS}" = "true" ]; then \
+		dnf install -y libavcodec-freeworld && dnf clean all && \
+		ffmpeg -hide_banner -decoders 2>/dev/null | grep -q ' h264 '; \
+	fi
+
 # Terraform, k9s, oc and argocd: not packaged in Fedora, so pinned downloads. curl/on-demand
 # unzip so this survives `--build-arg BASE_PACKAGES=""`. docs/image-design.md#terraform-and-k9s-use-curl-not-wget
-ARG TERRAFORM_VERSION=1.14.8
-ARG K9S_VERSION=0.51.0
-ARG OC_VERSION=4.22.6
-ARG ARGOCD_VERSION=3.4.6
+ARG TERRAFORM_VERSION=1.17.3
+ARG K9S_VERSION=0.60.0
+ARG OC_VERSION=4.22.25
+ARG ARGOCD_VERSION=3.6.7
 ARG TARGETARCH
 RUN ARCH="${TARGETARCH:-amd64}" && \
 	case "${ARCH}" in amd64) OC_ARCH=x86_64 ;; *) OC_ARCH="${ARCH}" ;; esac && \
@@ -166,6 +176,18 @@ exit 0
 EOF
 RUN chmod 0755 /custom-cont-init.d/00-ca-certs.sh && \
 	bash -n /custom-cont-init.d/00-ca-certs.sh
+
+# A fresh named volume is seeded with the image's own dotfiles, owned by the uid abc was built
+# with; PUID moves abc and leaves them behind.
+RUN cat > /custom-cont-init.d/07-config-owner.sh <<'EOF'
+#!/bin/bash
+[ "$(id -u)" = "0" ] && [ "$(id -u abc)" != "BUILD_UID" ] || exit 0
+find /config -maxdepth 1 -type f -user BUILD_UID -exec chown -h abc:abc {} +
+EOF
+RUN sed -i "s/BUILD_UID/$(id -u abc)/g" /custom-cont-init.d/07-config-owner.sh && \
+	grep -q "$(id -u abc)" /custom-cont-init.d/07-config-owner.sh && \
+	chmod 0755 /custom-cont-init.d/07-config-owner.sh && \
+	bash -n /custom-cont-init.d/07-config-owner.sh
 
 # Declared for discoverability in `docker inspect`; the script defaults to it anyway.
 ENV CA_CERT_DIR=/certs
@@ -366,40 +388,8 @@ else
 fi
 EOF
 
-# nvidia-container-toolkit does not inject the EGL-on-X11 platform libraries, and they are
-# driver-locked so they cannot be baked in. Written only when a mount supplies them.
-# docs/image-design.md#firefox-egl-on-x11-then-vaapi
-RUN cat > /custom-cont-init.d/08-nvidia-egl-x11.sh <<'EOF'
-#!/bin/bash
-command -v nvidia-smi >/dev/null 2>&1 || exit 0
-n=0
-for p in xcb xlib; do
-  cfg="/usr/share/egl/egl_external_platform.d/20_nvidia_${p}.json"
-  lib=$(find /usr/lib /usr/lib64 -name "libnvidia-egl-${p}.so.1" 2>/dev/null | head -1)
-  if [ -z "${lib}" ]; then
-    rm -f "${cfg}" 2>/dev/null
-    continue
-  fi
-  want=$(printf '{\n    "file_format_version" : "1.0.0",\n    "ICD" : {\n        "library_path" : "libnvidia-egl-%s.so.1"\n    }\n}' "${p}")
-  # A deployment may also bind-mount the config read-only; that is correct, not an error.
-  if [ "$(cat "${cfg}" 2>/dev/null)" = "${want}" ]; then
-    n=$((n+1))
-  elif printf '%s\n' "${want}" > "${cfg}" 2>/dev/null; then
-    n=$((n+1))
-  else
-    echo "[custom-init] WARNING: cannot write ${cfg}; EGL-on-X11 will not load" >&2
-  fi
-done
-if [ "${n}" -eq 0 ]; then
-  echo "[custom-init] no EGL-on-X11 platform libraries; Firefox will use GLX and decode video on the CPU" >&2
-  exit 0
-fi
-ldconfig
-echo "[custom-init] wrote ${n} nvidia EGL-on-X11 platform config(s)"
-EOF
-
-# VAAPI needs EGL, so these prefs are worth nothing without 08- above having found the
-# libraries. FIREFOX_DISABLE_AV1 forces VP9 for cards with no AV1 decode block.
+# Firefox leaves VAAPI off for NVIDIA. FIREFOX_DISABLE_AV1 forces VP9 for cards with no AV1
+# decode block.
 # docs/image-design.md#firefox-egl-on-x11-then-vaapi
 RUN cat > /custom-cont-init.d/09-firefox-vaapi.sh <<'EOF'
 #!/bin/bash
@@ -419,8 +409,9 @@ echo "[custom-init] wrote Firefox VAAPI prefs (AV1 disabled: ${FIREFOX_DISABLE_A
   echo "[custom-init] WARNING: MOZ_DISABLE_RDD_SANDBOX unset; the RDD process cannot open /dev/dri and decode stays on the CPU" >&2
 EOF
 
-# The runtime injects the GBM backend into the node's libdir; Fedora's libgbm only
-# searches /usr/lib64/gbm, so without a link there kwin falls back to software rendering.
+# The runtime injects the GBM backend into the host's libdir; Fedora's libgbm only searches
+# /usr/lib64/gbm. selkies points its own session at it through GBM_BACKENDS_PATH, which
+# nothing started outside that session (sshd, exec) inherits.
 # docs/image-design.md#nvidia-libraries-land-in-the-wrong-libdir
 RUN cat > /custom-cont-init.d/06-nvidia-gbm-link.sh <<'EOF'
 #!/bin/bash
@@ -485,11 +476,9 @@ EOF
 # Activate or discard the scripts above, per the ARGs. Dropping --no-lockscreen is what
 # makes kwin register the ScreenSaver service at all.
 RUN chmod 0755 /custom-cont-init.d/02-nvidia-proc-unmount.sh \
-		/custom-cont-init.d/06-nvidia-gbm-link.sh \
-		/custom-cont-init.d/08-nvidia-egl-x11.sh /custom-cont-init.d/09-firefox-vaapi.sh && \
+		/custom-cont-init.d/06-nvidia-gbm-link.sh /custom-cont-init.d/09-firefox-vaapi.sh && \
 	bash -n /custom-cont-init.d/02-nvidia-proc-unmount.sh && \
 	bash -n /custom-cont-init.d/06-nvidia-gbm-link.sh && \
-	bash -n /custom-cont-init.d/08-nvidia-egl-x11.sh && \
 	bash -n /custom-cont-init.d/09-firefox-vaapi.sh && \
 	if [ "${ENABLE_NVIDIA_FLATPAK_GL}" = "true" ]; then \
 		chmod 0755 /custom-cont-init.d/03-nvidia-flatpak-gl.sh && \

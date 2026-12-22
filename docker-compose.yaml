@@ -72,14 +72,6 @@ services:
       - dailytop-config:/config
       # Extra root CAs; an empty mount is fine. See certs/README.md.
       - ./certs:/certs:ro
-      # NVIDIA 3/3 -- the EGL-on-X11 platform libraries, which the container toolkit does
-      # not inject and which are driver-locked, so they cannot be baked in. Without them
-      # Firefox uses GLX, VAAPI is unavailable, and video decode stays on the CPU.
-      # Mount the soname, never the versioned file: the version moves with the driver, and
-      # docker silently creates a directory in place of a missing bind source.
-      # Set NVIDIA_EGL_LIB_DIR in .env for a distro that is not /usr/lib.
-      # - ${NVIDIA_EGL_LIB_DIR:-/usr/lib}/libnvidia-egl-xcb.so.1:/usr/lib64/libnvidia-egl-xcb.so.1:ro
-      # - ${NVIDIA_EGL_LIB_DIR:-/usr/lib}/libnvidia-egl-xlib.so.1:/usr/lib64/libnvidia-egl-xlib.so.1:ro
       # Uncomment to build images inside the desktop. On an overlayfs-backed host the
       # inner dockerd falls back to fuse-overlayfs and BuildKit to its copying native
       # snapshotter; the source must be on a real filesystem, so set DOCKER_DATA_ROOT if

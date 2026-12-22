@@ -396,7 +396,7 @@ nvidia-smi --query-gpu=utilization.decoder --format=csv,noheader   # 0% while pl
 `RDD Process dri=0` during playback means every frame is decoded on the CPU. Three things
 have to be true together, and any one missing produces exactly this symptom:
 
-1. The EGL-on-X11 platform libraries are mounted, so Firefox gets hardware WebRender —
+1. The EGL-on-X11 platform libraries are present, so Firefox gets hardware WebRender —
    [image-design.md](image-design.md#firefox-egl-on-x11-then-vaapi). Software WebRender
    disables hardware decode wholesale, whatever the prefs say.
 2. `MOZ_DISABLE_RDD_SANDBOX=1`, or the RDD process cannot open `/dev/dri` at all.
