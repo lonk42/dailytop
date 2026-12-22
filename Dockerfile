@@ -189,6 +189,21 @@ RUN sed -i "s/BUILD_UID/$(id -u abc)/g" /custom-cont-init.d/07-config-owner.sh &
 	chmod 0755 /custom-cont-init.d/07-config-owner.sh && \
 	bash -n /custom-cont-init.d/07-config-owner.sh
 
+# glycin sandboxes every icon it loads with bwrap, and misreads the error AppArmor causes as a
+# working sandbox: a GTK 3 app then aborts on its first icon. docs/image-design.md#gtk-icon-loading
+RUN cat > /custom-cont-init.d/08-glycin-sandbox.sh <<'EOF'
+#!/bin/bash
+VAR=/run/s6/container_environment/GLYCIN_DISABLE_SANDBOX
+[ -e "${VAR}" ] && exit 0
+/command/s6-setuidgid abc bwrap --unshare-all --die-with-parent --ro-bind /usr /usr \
+  --symlink /usr/lib64 /lib64 --dev /dev /usr/bin/true 2>/dev/null && exit 0
+printf 'i-know-the-risks' > "${VAR}"
+echo "[custom-init] bwrap cannot run here; image loading is not sandboxed"
+EOF
+RUN chmod 0755 /custom-cont-init.d/08-glycin-sandbox.sh && \
+	bash -n /custom-cont-init.d/08-glycin-sandbox.sh && \
+	grep -qa GLYCIN_DISABLE_SANDBOX /usr/lib64/libglycin-2.so.0
+
 # Declared for discoverability in `docker inspect`; the script defaults to it anyway.
 ENV CA_CERT_DIR=/certs
 

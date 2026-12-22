@@ -372,6 +372,17 @@ That is why this never appears on a deployment that binds a host directory.
 
 ---
 
+## GTK apps abort with `Loader process exited early`
+
+```
+Gtk:ERROR:../gtk/gtkiconhelper.c:495:ensure_surface_for_gicon: assertion failed (error == NULL)
+```
+
+glycin cannot run its `bwrap` sandbox, usually because AppArmor confines the pod.
+The image tests for this at start and logs `bwrap cannot run here; image loading is not sandboxed`.
+On an image older than 3.1.1, set `GLYCIN_DISABLE_SANDBOX=i-know-the-risks` on the container.
+See [GTK icon loading](image-design.md#gtk-icon-loading).
+
 ## Video caps the stream around 20fps, but the desktop is smooth
 
 The desktop feels fine and the selkies FPS counter reaches 60, until a video plays — then

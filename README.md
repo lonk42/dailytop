@@ -203,6 +203,8 @@ one. They are documented so they can be dropped when upstream fixes them:
 - **Flatpaks fail under the NVIDIA runtime.** The toolkit's overmount on
   `/proc/driver/nvidia/params` trips the kernel's `mount_too_revealing` check and bwrap
   cannot start. [Detail](docs/image-design.md#nvidia-proc-overmount-breaks-flatpak)
+- **GTK apps abort in an AppArmor-confined pod.** The image loader's `bwrap` sandbox fails there without the loader noticing.
+  [Detail](docs/image-design.md#gtk-icon-loading)
 - **No lock screen.** kwin is launched with `--no-lockscreen`, and on Plasma 6 Wayland
   kwin is what registers the ScreenSaver DBus service.
   [Detail](docs/image-design.md#the-kde-lock-screen)

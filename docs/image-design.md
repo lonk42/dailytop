@@ -52,6 +52,7 @@ s6-rc-db -c <db> all-dependencies init-custom-files | grep -x init-selkies-confi
 | `05-unpriv-passwd.sh` | coder, `UNPRIVILEGED=true` only | [A passwd entry for an arbitrary uid](unprivileged.md#what-the-image-changes) |
 | `06-nvidia-gbm-link.sh` | desktop | [The GBM backend, in Fedora's libdir](#nvidia-libraries-land-in-the-wrong-libdir) |
 | `07-config-owner.sh` | base | [Hand the seeded dotfiles in a fresh `/config` to `PUID`](#ownership-of-a-fresh-config-volume) |
+| `08-glycin-sandbox.sh` | base | [Load icons where bwrap cannot run](#gtk-icon-loading) |
 | `09-firefox-vaapi.sh` | desktop | [Firefox hardware decode prefs](#firefox-egl-on-x11-then-vaapi) |
 
 ## base
@@ -81,6 +82,25 @@ it — notably `svc-coder-agent`, whose first act is curling the Coder access UR
 
 An empty named volume is seeded from the image's `/config`, whose dotfiles belong to the uid `abc` was built with.
 `PUID` then moves `abc` to another uid and leaves them behind, so `07-config-owner.sh` hands them over.
+
+### GTK icon loading
+
+GTK loads images through glycin, which runs each loader inside `bwrap`.
+glycin tests whether `bwrap` works and skips the sandbox when it does not, but it recognises only certain error messages.
+Under AppArmor, which containerd applies to unprivileged pods on Debian and Ubuntu nodes, `bwrap` fails with a different one:
+
+```
+bwrap: Failed to make / slave: Permission denied
+```
+
+glycin takes that as a working sandbox, every image fails to load, and a GTK 3 application such as clipit aborts on its first icon.
+
+`08-glycin-sandbox.sh` runs the same kind of `bwrap` command as the session user at start, and sets `GLYCIN_DISABLE_SANDBOX` when it fails.
+A container where `bwrap` works, such as a privileged one, keeps the sandbox.
+Setting the variable on the container skips the test.
+
+The base installs a `proot` stand-in at `~/.local/bin/bwrap` and names it in `BWRAP`.
+glycin reads neither: it takes `bwrap` from the session's `PATH`, which does not include `~/.local/bin`.
 
 ### Terraform and k9s use curl, not wget
 
