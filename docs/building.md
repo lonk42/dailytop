@@ -95,7 +95,7 @@ More in [build environment gotchas](troubleshooting.md#build-environment-gotchas
 
 | Arg | Default | Notes |
 |---|---|---|
-| `FULL_PACKAGES` | `sshpass irssi mutt` | |
+| `FULL_PACKAGES` | `sshpass irssi mutt yt-dlp` | |
 | `FULL_FLATPAKS` | *(empty)* | Extra flatpaks for this target only, e.g. `org.gimp.GIMP` |
 | `INSTALL_DIND` | `true` | `false` **removes** the base's `svc-docker` — [why](image-design.md#docker-in-docker) |
 | `DOCKER_VERSION` | `29.10.2` | Static Docker from `download.docker.com` |

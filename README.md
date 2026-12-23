@@ -46,7 +46,7 @@ dailytop is a much fatter base including support for a larger variety of desktop
 |---|---|---|
 | `base` | Upstream fixes, the CLI toolkit, VS Code. | Firefox, Chromium, gh, aws/az/gcloud, helm, kubectl, oc, k9s, argocd, Terraform/OpenTofu, yakuake, clipit, kontinue; no flatpaks |
 | `desktop` | `base` + a full desktop session. | flatpak + Flathub, Spotify, Claude Desktop, Firefox hardware decode |
-| `full` | `desktop` + a workstation toolchain. | sshd, DinD, `sshpass`, `irssi`, `mutt` |
+| `full` | `desktop` + a workstation toolchain. | sshd, DinD, `sshpass`, `irssi`, `mutt`, `yt-dlp` |
 | `k8s` | `desktop` + NVIDIA defaults for a cluster. | `vainfo`, the NVIDIA video-decode environment baked in, no sshd or DinD |
 | `coder` | A [Coder](https://coder.com) workspace. | `base` + the Coder agent as an s6 service; no flatpaks, no HTTP basic auth |
 

@@ -562,7 +562,7 @@ RUN find /config -mindepth 1 -maxdepth 1 ! -user abc -exec rm -rf {} +
 # =============================================================================
 FROM desktop AS full
 
-ARG FULL_PACKAGES="sshpass irssi mutt"
+ARG FULL_PACKAGES="sshpass irssi mutt yt-dlp"
 ARG FULL_FLATPAKS=""
 ARG INSTALL_DIND=true
 ARG INSTALL_SSHD=true
